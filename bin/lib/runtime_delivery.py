@@ -948,7 +948,24 @@ class RuntimeDelivery(RuntimeFiles):
             return []
         return reply.stdout.splitlines()
 
+    def memory_admit(self):
+        # R-183 also covers global launch/retry/provider-exec entry points.
+        home=Path(self.client.config.get('agentstack_home',str(Path.home()/'.agentstack')))
+        env=dict(os.environ,AGENTSTACK_RUNTIME_DIR=str(home/'runtime'))
+        if not (home/'bin/agentstack-memory-budget').exists() and env.get('AGENTSTACK_FLEET_COMPAT') != '1':
+            return
+        try:
+            result=subprocess.run([str(home/'bin/agentstack-memory-budget'),'admit'],
+                capture_output=True,text=True,timeout=20,env=env)
+        except (OSError,subprocess.SubprocessError):
+            print('memory admission refused: measurement unavailable',file=sys.stderr)
+            raise SystemExit(75)
+        if result.returncode:
+            print((result.stderr.strip().splitlines() or ['memory admission refused'])[0],file=sys.stderr)
+            raise SystemExit(result.returncode)
+
     def create_wrapper(self,row,provider_session_id=None):
+        self.memory_admit()
         args=[sys.executable,str(Path(__file__).with_name('runtime_client.py')),'--context',str(self.client.path),'--',
               'execute-launch',row['launch_id'],row['receipt_nonce']]
         if provider_session_id:args.append(provider_session_id)
@@ -1003,6 +1020,7 @@ class RuntimeDelivery(RuntimeFiles):
             return {'ok':True,'launch_id':row['launch_id'],'prepared':True,'runtime_ready':False,'phase':'gated','reason':None}
 
     def start(self, provider, cwd, *, detached=False, launch_kind='startup', provider_session_id=None):
+        self.memory_admit()
         c=self.client
         if provider=='gemini' and (not c.outputs['child'].exists() or not c.outputs['task'].exists()):self.fail('GEMINI_INTERACTIVE_RUNTIME_UNSUPPORTED')
         if provider=='codex':self.codex_trust()
@@ -1131,6 +1149,7 @@ class RuntimeDelivery(RuntimeFiles):
         return code if code>=0 else 128-code
 
     def exec_provider(self,launch_id,nonce,provider_session_id=None):
+        self.memory_admit()
         """Internal exec child: only a direct child of the recorded live runner."""
         c=self.client
         with c.operation_mutex():

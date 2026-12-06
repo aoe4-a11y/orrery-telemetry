@@ -105,6 +105,14 @@ fi
 # ログ（stderr）: 詳細ログ
 
 set -euo pipefail
+# ORRERY-UP-9 / R-183: keep the installed fleet's admission before effects.
+_ags_memory_gate="${AGENTSTACK_HOME:-$HOME/.agentstack}/bin/agentstack-memory-budget"
+if [[ -x "$_ags_memory_gate" ]]; then
+    "$_ags_memory_gate" admit || exit $?
+elif [[ "${AGENTSTACK_FLEET_COMPAT:-0}" == 1 ]]; then
+    printf '%s\n' 'memory admission refused: fleet gate unavailable' >&2
+    exit 75
+fi
 
 HOOKS_DIR="${AGENTSTACK_HOOKS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 # Policy belongs to this launcher version, not an optional hooks override.

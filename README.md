@@ -9,3 +9,5 @@ ORRERY Telemetry は installer、agent の状態と履歴、ORRERY Mail を受�
 - [開発者向けの文書](docs/README.md) · [Dashboard API](docs/api.md)
 - [開発と試験](CONTRIBUTING.md) · [変更履歴](CHANGELOG.md)
 - [ライセンス](LICENSE) · [第三者コンポーネントと同梱 Mail の来歴](docs/third-party.md)
+
+既存 fleet を更新するこの fork の差分は [2026.11.30 fleet 更新候補](docs/fleet-up9.md) を参照。

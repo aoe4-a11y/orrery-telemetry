@@ -9,3 +9,5 @@ Start with the ORRERY cockpit in your browser. [Quick start and guides](https://
 - [Developer documentation](docs/README.en.md) · [Dashboard API](docs/api.en.md)
 - [Build, test, and contribute](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 - [License](LICENSE) · [Third-party components and bundled Mail provenance](docs/third-party.md)
+
+For this fork’s existing-fleet update behavior, see [the 2026.11.30 fleet candidate](docs/fleet-up9.md).
