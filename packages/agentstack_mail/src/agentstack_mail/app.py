@@ -5032,6 +5032,7 @@ async def _list_inbox(
     since_ts: Optional[str],
     topic: Optional[str] = None,
     since_id: Optional[int] = None,
+    message_id: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     if project.id is None or agent.id is None:
         raise ValueError("Project and agent must have ids before listing inbox.")
@@ -5056,6 +5057,8 @@ async def _list_inbox(
         if since_id is not None:
             stmt = stmt.where(Message.id > since_id, MessageRecipient.message_id > since_id)
             stmt = stmt.order_by(desc(Message.id))
+        if message_id is not None:
+            stmt = stmt.where(Message.id == message_id)
         if urgent_only:
             # Match the predicate of the partial urgent-inbox index.
             stmt = stmt.where(text("messages.importance IN ('high', 'urgent')"))
@@ -9039,6 +9042,7 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
         topic: Optional[str] = None,
         format: Optional[str] = None,
         since_id: Optional[InboxCursor] = None,
+        message_id: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         """
         Retrieve recent messages for an agent without mutating read/ack state.
@@ -9051,6 +9055,7 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
         - `limit`: max number of messages (default 20)
         - `include_bodies`: include full Markdown bodies in the payloads
         - `topic`: filter to messages with this topic tag
+        - `message_id`: retrieve one recipient-owned message independent of inbox age
 
         Usage patterns
         --------------
@@ -9071,6 +9076,8 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
         }}}
         ```
         """
+        if message_id is not None and (type(message_id) is not int or message_id < 1):
+            raise ValueError("message_id must be a positive integer")
         # Validate limit parameter bounds
         if limit < 1:
             raise ToolExecutionError(
@@ -9102,6 +9109,7 @@ def build_mcp_server(peer_mail_runtime: PeerMailRuntime | None = None) -> FastMC
             agent = await _get_agent(project, agent_name)
             items = await _list_inbox(
                 project, agent, limit, urgent_only, include_bodies, since_ts, topic=topic, since_id=since_id,
+                message_id=message_id,
             )
             if settings.notifications.enabled:
                 with suppress(Exception):

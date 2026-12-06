@@ -4133,6 +4133,49 @@ def _stalled_turn_fields(row: dict, now: float) -> dict:
             "stall_reason_code": code, "stall_at": at}
 
 
+def _seat_codex_model(pane_pid, process_tree):
+    """Read model and effort from the Codex process beneath this pane."""
+    pid = _agent_process_pid(pane_pid, process_tree, "codex-cli")
+    if not pid:
+        return "", ""
+    try:
+        result = subprocess.run(["ps", "-p", str(pid), "-o", "args="],
+                                capture_output=True, text=True, timeout=3)
+        args = shlex.split(result.stdout) if result.returncode == 0 else []
+        model = next((args[i + 1] for i, arg in enumerate(args[:-1])
+                      if arg == "--model"), "")
+        effort = next((arg.split("=", 1)[1] for arg in args
+                       if arg.startswith("model_reasoning_effort=")), "")
+        return model, effort
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "", ""
+
+def _seat_contract_tasks():
+    """Use the last contract row for each seat; unreadable titles fall back."""
+    latest = {}
+    try:
+        with open(os.path.expanduser("~/.agentstack/runtime/interplay/contracts.jsonl"), encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    if row.get("seat"):
+                        latest[row["seat"]] = row
+                except (ValueError, AttributeError):
+                    continue
+    except OSError:
+        return {}
+    tasks = {}
+    for seat, row in latest.items():
+        try:
+            with open(row["task_file"], encoding="utf-8") as stream:
+                title = stream.readline().strip().lstrip("# ").strip()
+            if row.get("id") and title:
+                tasks[seat] = f"{row['id']} — {title}"
+        except (OSError, KeyError, TypeError):
+            continue
+    return tasks
+
+
 @_with_registration_batch
 def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_history: bool = False,
                  rotation_evidence=None) -> list[dict]:
@@ -4149,6 +4192,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         phase_start = now
 
     sessions = _display_tmux_state()
+    contract_tasks = _seat_contract_tasks()
     record_timing("tmux")
     try:
         mail_agents, mail_instr = agentmail_state(instruction_names=sessions)
@@ -4213,6 +4257,17 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             reader_fields["reader_phase"] = "compacting"
             if phase[1]:
                 reader_fields["reader_phase_elapsed"] = phase[1]
+        # fleet: the Codex process argv is the authority for the running model (R-084 roster).
+        process_model, process_effort = _seat_codex_model(s.get("pane_pid"), process_tree) if (program or "").startswith("codex") else ("", "")
+        match = re.fullmatch(r"gpt-(\d+(?:\.\d+)?)-(sol|terra|luna|astra)", process_model, re.I)
+        process_display = (f"GPT {match.group(1)} {match.group(2).title()}"
+                           if match else _display_model(process_model))
+        if process_display and process_effort:
+            process_display += "・" + process_effort
+        model_fields = _agent_model_fields(rt.get("pane_model"), (m or {}).get("model_raw"), program,
+                                           registered_display=(m or {}).get("model"))
+        if process_display:
+            model_fields["model"] = process_display
         rows.append(
             {
                 "name": name,
@@ -4235,8 +4290,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "requested_name": substitutions.get(name, ""),
                 "cmd": s["cmd"],
                 "live": live,
-                **_agent_model_fields(rt.get("pane_model"), (m or {}).get("model_raw"), program,
-                                      registered_display=(m or {}).get("model")),
+                **model_fields,
                 "program": program,
                 "ctx_window": (rt.get("ctx_window") if program in harness_runtime.HARNESSES else
                                rt.get("ctx_window") or _ctx_window(
@@ -4246,7 +4300,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "provider_stall": _provider_stall_view(name, s) if running else None,
                 "work_disp": rt.get("work_disp"),
                 "last_disp": rt.get("last_disp"),
-                "task": (m or {}).get("task", ""),
+                "task": contract_tasks.get(name) or (m or {}).get("task", ""),
                 "instruction": mail_instr.get(name),
                 "deliv": len(didx.get(name, [])),
                 "mail_active": m["last_active"] if m else None,
