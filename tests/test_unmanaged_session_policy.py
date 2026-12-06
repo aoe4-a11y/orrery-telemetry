@@ -1719,9 +1719,9 @@ def test_the_audit_log_does_not_grow_without_bound(tmp_path: Path) -> None:
     )
     assert log.exists()
     assert log.stat().st_size < 4096, "the oversized log was appended to rather than rotated"
-    assert (tmp_path / "runtime" / "logs" / "unmanaged_sessions.jsonl.1").exists(), (
-        "the previous generation was discarded instead of kept"
-    )
+    generations = list(log.parent.glob(log.name + ".generation-*"))
+    assert len(generations) == 1, "exactly one prior generation must be kept"
+    assert generations[0].read_text(encoding="utf-8") == "x" * 4096
 
 
 @pytest.mark.parametrize("guard", ["registration", "reservation"])
@@ -1946,8 +1946,9 @@ def test_the_retained_generation_survives_concurrent_rotation(tmp_path: Path) ->
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(one, range(8)))
 
-    kept = tmp_path / "runtime" / "logs" / "unmanaged_sessions.jsonl.1"
-    assert kept.exists(), "the retained generation is gone"
+    generations = list(log.parent.glob(log.name + ".generation-*"))
+    assert len(generations) == 1, "concurrent hooks must retain exactly one generation"
+    kept = generations[0]
     assert "sentinel" in kept.read_text(encoding="utf-8"), (
         "the retained generation is not the history it replaced"
     )

@@ -212,6 +212,11 @@ def test_actual_tool_schemas_match_the_frozen_live_contract() -> None:
         "anyOf": [{"type": "integer"}, {"type": "null"}], "default": None,
     }
     assert "existing_agent_id" not in registration_schema.get("required", [])
+    inbox_schema = actual["fetch_inbox"]["inputSchema"]
+    assert inbox_schema["properties"].pop("message_id") == {
+        "anyOf": [{"type": "integer"}, {"type": "null"}], "default": None,
+    }
+    assert "message_id" not in inbox_schema.get("required", [])
     assert actual == expected
     tools = asyncio.run(build_mcp_server().get_tools())
     assert {
