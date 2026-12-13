@@ -171,9 +171,10 @@ PY
 # bash 3.2 で動くため、background + watchdog で自前実装する。これにより
 # tmux のブロックが本体ループへ波及しなくなる。
 run_to() {
-    local secs="$1" grace=0.3
+    # fleet DASH-EXIT-PRODUCER-2: the TERM->KILL grace comes from
+    # AGENTSTACK_RUN_TO_GRACE so the upstream two-argument form is unchanged.
+    local secs="$1" grace="${AGENTSTACK_RUN_TO_GRACE:-0.3}"
     shift
-    if [[ "$1" == --grace ]]; then grace="$2"; shift 2; fi
     "$@" &
     local cmd_pid=$!
     # watchdog: fd を /dev/null へ向ける ($(run_to ...) が watchdog の stdout 保持で
@@ -233,6 +234,26 @@ print(body[:body_limit].replace("\r", " ").replace("\n", " ⏎ "))
 print("1" if message.get("body_truncated") or len(body) > body_limit else "0")
 print(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}")
 print(notification_key(message, st))
+PY
+}
+
+# Upstream helper kept for its callers' contract; fleet DV-59 keeps absent
+# seats' signals, so the worker does not call it.
+discard_absent_signal() {
+    python3 - "$1" "$2" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+try:
+    info = path.lstat()
+    identity = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
+    # A legacy dirty bit may have been refreshed while the worker ran.
+    if stat.S_ISREG(info.st_mode) and identity == sys.argv[2]:
+        path.unlink()
+except FileNotFoundError:
+    pass
 PY
 }
 
@@ -1116,7 +1137,11 @@ deliver_worker() {
         # After TERM, allow an in-flight erase/restore and one tmux wait.
         timeout=$((TMUX_TIMEOUT + 24))
         grace=25
-        worker=run_notice_consumer
+        # Exec the consumer itself so run_to's TERM reaches the process that
+        # defers it; without the installed consumer keep the tmux adapter.
+        if [[ -n "${_ags_legacy_consumer:-}" && -f "${_ags_legacy_consumer%/*}/runtime_tmux_consumer.py" ]]; then
+            worker=run_notice_consumer
+        fi
     fi
     # Keep the same delivery lease during the short retries. They may resume
     # a matching draft but must never paste again, even if the editor is empty.
@@ -1124,7 +1149,7 @@ deliver_worker() {
         submit_rc=0 submit_reason="" pane_owner=""
         paste_stage=not_reached submit_stage=not_reached confirm_stage=not_reached
         diagnostic_file=$(mktemp "${TMPDIR:-/tmp}/agentstack-notify-reason.XXXXXX") || diagnostic_file=""
-        AGENTSTACK_RUNTIME_DIR="$STATE_DIR" run_to "$timeout" --grace "$grace" "$worker" "${submit_args[@]}" \
+        AGENTSTACK_RUNTIME_DIR="$STATE_DIR" AGENTSTACK_RUN_TO_GRACE="$grace" run_to "$timeout" "$worker" "${submit_args[@]}" \
             2>"${diagnostic_file:-/dev/null}" || submit_rc=$?
         attempt="${diagnostic_file##*.}"
         if [[ -n "$diagnostic_file" ]]; then
