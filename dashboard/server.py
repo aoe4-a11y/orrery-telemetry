@@ -16193,16 +16193,23 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
 _AGENT_PROCESS_NAMES = {"claude", "codex", "node", "agy"}
 
 
-def _tmux_session_env(session: str, key: str) -> str:
+def _tmux_session_env(session: str, key: str, *, require_read: bool = False) -> str:
     """Read one tmux session environment value without executing shell text."""
     if not _valid(session) or re.fullmatch(r"[A-Z0-9_]+", key or "") is None:
         return ""
     result = _tmux_run(['show-environment', '-t', f'={session}', key], capture_output=True, text=True, timeout=3)
     if result.returncode != 0:
+        missing = result.returncode == 1 and (result.stderr or "").strip() == f"unknown variable: {key}"
+        if require_read and not missing:
+            raise RuntimeError("tmux session environment unavailable")
         return ""
     line = (result.stdout or "").strip()
     prefix = f"{key}="
-    return line[len(prefix):] if line.startswith(prefix) else ""
+    if line.startswith(prefix):
+        return line[len(prefix):]
+    if require_read and line != f"-{key}":
+        raise RuntimeError("tmux session environment unrecognized")
+    return ""
 
 
 def _fresh_agent_process_pid(session: str, program: str | None) -> int | None:
@@ -16350,6 +16357,38 @@ def _write_exit_refusal_frame(session, reason, frame, *, harness=None):
                                      log_label="Exit refused")
 
 
+def _preserve_legacy_exit_identity(session, admit):
+    """Keep a guarded launch restartable using its existing cleanup veto."""
+    try:
+        journal = _tmux_session_env(session, 'AGENTSTACK_LAUNCH_JOURNAL', require_read=True)
+        name = _tmux_session_env(session, 'AGENTSTACK_LIFECYCLE_NAME', require_read=True)
+        if not journal and not name:
+            return admit()  # No legacy lifecycle owner for this launch.
+        if not journal or name != session:
+            return False
+
+        lifecycle = _runtime_runpy.run_path(str(Path(HOOKS_DIR) / 'seat_lifecycle.py'))
+        seat = lifecycle['Seat'](RUNTIME_DIR, session)
+        # Never wait on a concurrent restart while holding the pane lock.
+        with seat.locked(blocking=False):
+            if not admit():
+                return False
+            launch = seat.validate(journal, automatic=True)
+            if launch is None:
+                # An obsolete or already preserved launch cannot be cleaned
+                # up automatically. Still reject a journal for another seat.
+                try:
+                    seat.load(journal)
+                except FileNotFoundError:
+                    pass
+                return admit()
+            launch['preserve'] = True
+            lifecycle['atomic_json'](Path(journal), launch)
+            return admit()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
 def _do_exit(session: str, *, sessions=None, verified_program=None, expected_start=_TOOLS_UNSET) -> dict:
     """running/finished エージェントに `/exit` を送り、Claude を graceful exit させる。
 
@@ -16465,12 +16504,20 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
     interrupt_key = None
     if verified_program in harness_runtime.HARNESSES:
         interrupt_key = "C-c" if program == "hermes" else "Escape"
+    def admitted():
+        return observed_target() == observed and same_launch()
+
+    before_exit = None
+    if program in _CODEX_PROGRAMS or (program or '').startswith('claude'):
+        before_exit = lambda: _preserve_legacy_exit_identity(session, admitted)
     error, interrupted = _MODE_API['runtime_tmux_api']()['submit_terminal_exit'](
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
-        lambda: observed_target() == observed and same_launch(), pane, interrupt_key=interrupt_key,
+        admitted, pane, interrupt_key=interrupt_key,
         activity=lambda screen: harness_activity.parse_activity(screen, program),
         on_refusal=lambda reason, frame: _write_exit_refusal_frame(
-            session, reason, frame, harness=program))
+            session, reason, frame, harness=program),
+        seat=session, supervisor_state=Path(RUNTIME_DIR) / 'supervisor-state.json',
+        before_exit=before_exit, codex_seat=program in _CODEX_PROGRAMS)
     if error:
         return {"ok": False, "error": error}
     if interrupted:

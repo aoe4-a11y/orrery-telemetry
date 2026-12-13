@@ -80,7 +80,7 @@ importance_at_least() {
 #   - legacy signal は server-owned dirty bit、per-message は配送ごとの通知
 #   - notify-state.json で「(agent, msg_id) → 配送結果」を永続キャッシュ
 #   - notify-locks/ で短命 lease lock (重複 inject 防止、watcher/daemon dual で必須)
-#   - 一時的な失敗は再試行し、確認済みの宛先不在は通知だけを取り下げる
+#   - 宛先不在の signal は残し、次のセッション一覧で再開できるようにする
 STATE_DIR="${AGENTSTACK_RUNTIME_DIR:-$HOME/.agentstack/runtime}"
 STATE_FILE="${STATE_DIR}/notify-state.json"
 # (agent, message) ごとの配送結果は重複通知を防ぐために残すが、signal が消えた
@@ -171,18 +171,27 @@ PY
 # bash 3.2 で動くため、background + watchdog で自前実装する。これにより
 # tmux のブロックが本体ループへ波及しなくなる。
 run_to() {
-    local secs="$1"; shift
+    local secs="$1" grace=0.3
+    shift
+    if [[ "$1" == --grace ]]; then grace="$2"; shift 2; fi
     "$@" &
     local cmd_pid=$!
     # watchdog: fd を /dev/null へ向ける ($(run_to ...) が watchdog の stdout 保持で
     # ハングしないように)。cmd 側は呼び出し元の stdout を保持し続ける。
-    ( sleep "$secs"; kill -TERM "$cmd_pid" 2>/dev/null; sleep 0.3; kill -KILL "$cmd_pid" 2>/dev/null ) >/dev/null 2>&1 &
+    ( sleep "$secs"; kill -TERM "$cmd_pid" 2>/dev/null || exit 0; sleep "$grace"; kill -KILL "$cmd_pid" 2>/dev/null ) >/dev/null 2>&1 &
     local wd_pid=$!
     local rc=0
     wait "$cmd_pid" 2>/dev/null || rc=$?
     kill "$wd_pid" 2>/dev/null || true
     wait "$wd_pid" 2>/dev/null || true
     return "$rc"
+}
+
+# run_to starts this function in a child. Keep the watchdog PID attached to
+# the same legacy consumer that the sourced tmux adapter normally calls.
+run_notice_consumer() {
+    local consumer="${_ags_legacy_consumer%/*}/runtime_tmux_consumer.py"
+    exec python3 "$consumer" "$@"
 }
 
 # 1行目は ok / invalid。Mail server は signal を直接 write_text するので、書きかけ
@@ -227,30 +236,27 @@ print(notification_key(message, st))
 PY
 }
 
-discard_absent_signal() {
-    python3 - "$1" "$2" <<'PY'
-import os
-import stat
-import sys
-from pathlib import Path
-path = Path(sys.argv[1])
-try:
-    info = path.lstat()
-    identity = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
-    # A legacy dirty bit may have been refreshed while the worker ran.
-    if stat.S_ISREG(info.st_mode) and identity == sys.argv[2]:
-        path.unlink()
-except FileNotFoundError:
-    pass
-PY
+WATCH_SESSIONS_KNOWN=0
+WATCH_SESSIONS=""
+WATCH_SESSIONS_AT=-2
+
+refresh_watch_sessions() {
+    local sessions
+    WATCH_SESSIONS_KNOWN=0
+    # Use the admitted tmux transport. Failure or timeout is not proof of absence.
+    if sessions=$(run_to "$TMUX_TIMEOUT" tmux list-sessions -F '#{session_name}' 2>/dev/null); then
+        WATCH_SESSIONS=$'\n'"$sessions"$'\n'
+        WATCH_SESSIONS_KNOWN=1
+    fi
+    WATCH_SESSIONS_AT=$SECONDS
 }
 
 state_should_attempt() {
-    python3 - "$STATE_FILE" "$1" "$2" "$RETRY_COOLDOWN" "${3:-}" <<'PY'
+    python3 - "$STATE_FILE" "$1" "$2" "$RETRY_COOLDOWN" "${3:-}" "${4:-}" <<'PY'
 import json, re, stat, sys, time
 from pathlib import Path
 
-path, agent, msg_key, seconds, signal_file = sys.argv[1:]
+path, agent, msg_key, seconds, signal_file, report_absence = sys.argv[1:]
 cooldown = int(seconds)
 compound = f"{agent}:{msg_key}"
 try:
@@ -259,6 +265,12 @@ try:
 except Exception:
     data = {}
 entry = data.get(compound) or {}
+# fleet DV-59: a kept signal for an absent seat is skipped at scan level; an
+# older terminal absence is revived only after a fresh positive lookup.
+if entry.get("last_result") == "session_not_found":
+    if report_absence and entry.get("terminal") is True:
+        print("terminal-absence")
+    sys.exit(0)
 if entry.get("last_result") == "success" or entry.get("terminal") is True:
     sys.exit(1)
 now = int(time.time())
@@ -473,6 +485,12 @@ try:
         data = {}
     now = int(time.time())
     entry = data.get(compound, {})
+    was_absent = entry.get("last_result") == "session_not_found"
+    if result == "session_present" and not (was_absent and entry.get("terminal") is True):
+        # Do not overwrite delivery state that changed since the lease check.
+        sys.exit(1)
+    if was_absent:
+        entry.pop("terminal", None)
     entry.update({
         "agent": agent,
         "msg_key": msg_key,
@@ -484,8 +502,6 @@ try:
     if result == "success":
         entry["last_success_epoch"] = now
         entry["last_success_ts"] = entry["last_attempt_ts"]
-    if result == "session_not_found":
-        entry["terminal"] = True
     if result == "success" or entry.get("terminal") or not reason:
         entry.pop("editor_blocked_since_epoch", None)
     elif reason in {"editor_not_empty", "editor_waiting", "draft_not_confirmed", "enter_not_confirmed", "enter_failed", "prior_delivery_unconfirmed", "notice_will_not_fit"}:
@@ -765,7 +781,7 @@ acquire_lock
 
 handle_signal_file() {
     local signal_file="$1"
-    local agent_name parent_dir per_msg_file=0
+    local agent_name signal_dir parent_dir per_msg_file=0
 
     if [[ -z "$signal_file" || ! -f "$signal_file" ]]; then
         return
@@ -773,8 +789,8 @@ handle_signal_file() {
 
     # Per-message layout: agents/{agent_name}/{msg_id}.signal
     # Legacy layout:      agents/{agent_name}.signal
-    parent_dir="${signal_file%/*}"
-    parent_dir="${parent_dir##*/}"
+    signal_dir="${signal_file%/*}"
+    parent_dir="${signal_dir##*/}"
     if [[ "$parent_dir" == "agents" ]]; then
         agent_name="${signal_file##*/}"
         agent_name="${agent_name%.signal}"
@@ -785,6 +801,15 @@ handle_signal_file() {
 
     if [[ -z "$agent_name" ]]; then
         return
+    fi
+
+    # A headless or interactive persistent manifest must still take the
+    # existing worker path. A new session is seen on refresh or recovery scan.
+    if [[ "${WATCH_SESSIONS_KNOWN:-0}" == 1 &&
+          "$WATCH_SESSIONS" != *$'\n'"$agent_name"$'\n'* &&
+          ! -e "$STATE_DIR/persistent/${agent_name}.json" &&
+          ! -L "$STATE_DIR/persistent/${agent_name}.json" ]]; then
+        return 0
     fi
 
     # Retry state and leases distinguish delivery from a transient failure.
@@ -850,19 +875,19 @@ handle_signal_file() {
     if (( waited_for_worker )); then
         state_should_attempt "$agent_name" "$msg_key" "$signal_file" || return 0
     fi
-    local lease_owner
+    local lease_owner absence_state
     lease_owner=$(acquire_delivery_lease "$agent_name" "$msg_key") || return 0
     # 直前の確認から lease 取得までの間に、前の worker が success を書いて lease を
     # 手放していることがある。その lease を取ると同じ msg の worker がもう1つ走るので、
     # 取った後にもう一度確かめ、不要なら自分の lease を返して終える。
-    if ! state_should_attempt "$agent_name" "$msg_key" "$signal_file"; then
+    if ! absence_state=$(state_should_attempt "$agent_name" "$msg_key" "$signal_file" report-absence); then
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
 
     log "Signal: ${agent_name} ← ${from} [${importance}]: ${subject}"
 
-    deliver_worker "$signal_file" "$agent_name" "$msg_key" "$from" "$subject" "$importance" "$per_msg_file" "$body_snippet" "$body_truncated" "$lease_owner" "$signal_identity" &
+    deliver_worker "$signal_file" "$agent_name" "$msg_key" "$from" "$subject" "$importance" "$per_msg_file" "$body_snippet" "$body_truncated" "$lease_owner" "$signal_identity" "$absence_state" &
 }
 
 # deliver_worker: 1 signal の配送を完結させる background ジョブ。すべての tmux
@@ -879,7 +904,7 @@ deliver_worker() {
     local from="$4" subject="$5" importance="$6" per_msg_file="$7"
     local body_snippet="${8:-}" body_truncated="${9:-0}"
     local lease_owner="${10:-}"
-    local signal_identity="${11:-}"
+    local signal_identity="${11:-}" absence_state="${12:-}"
     local session_name="$agent_name"
 
     # A persistent headless profile has no REPL pane to inject. Its wrapper
@@ -954,11 +979,19 @@ deliver_worker() {
         if ! sessions=$(run_to "$TMUX_TIMEOUT" tmux list-sessions -F '#{session_name}' 2>/dev/null); then
             state_mark_result "$agent_name" "$msg_key" "session_lookup_failed" "watcher" "session_lookup_failed"
         elif ! grep -Fxq -- "$session_name" <<< "$sessions"; then
-            discard_absent_signal "$signal_file" "$signal_identity"
-            state_mark_result "$agent_name" "$msg_key" "session_not_found" "watcher"
+            # fleet DV-59: keep the signal of an absent seat; the scan-level
+            # session cache skips it until the seat returns.
+            :
         else
             state_mark_result "$agent_name" "$msg_key" "inject_failed" "watcher" "pane_not_found"
         fi
+        release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
+        return 0
+    fi
+    # Revive terminal absence from an older watcher only after a fresh,
+    # positive worker lookup and while holding the existing delivery lease.
+    if [[ "$absence_state" == "terminal-absence" ]] &&
+       ! state_mark_result "$agent_name" "$msg_key" "session_present" "watcher"; then
         release_delivery_lease "$agent_name" "$msg_key" "$lease_owner"
         return 0
     fi
@@ -1074,11 +1107,16 @@ deliver_worker() {
     # A terminated wrapper can leave a child holding stderr open. A file
     # captures its diagnostic without making the watcher wait for pipe EOF.
     local retry waiting_for_echo=false timeout=$((TMUX_TIMEOUT + 2))
+    local worker=tmux grace=0.3
     local -a submit_args
     submit_args=(submit-input "$pane_id" "$paste_file" --mail-target "$pane_identity")
     if [[ -n "$signal_identity" ]]; then
         submit_args+=(--notice "$signal_file" "$signal_identity" "$agent_name:$msg_key")
-        timeout=$((TMUX_TIMEOUT + 9))
+        # Quiet 5s + erase 8s + restore 12s, or quiet + erase + delivery.
+        # After TERM, allow an in-flight erase/restore and one tmux wait.
+        timeout=$((TMUX_TIMEOUT + 24))
+        grace=25
+        worker=run_notice_consumer
     fi
     # Keep the same delivery lease during the short retries. They may resume
     # a matching draft but must never paste again, even if the editor is empty.
@@ -1086,7 +1124,7 @@ deliver_worker() {
         submit_rc=0 submit_reason="" pane_owner=""
         paste_stage=not_reached submit_stage=not_reached confirm_stage=not_reached
         diagnostic_file=$(mktemp "${TMPDIR:-/tmp}/agentstack-notify-reason.XXXXXX") || diagnostic_file=""
-        AGENTSTACK_RUNTIME_DIR="$STATE_DIR" run_to "$timeout" tmux "${submit_args[@]}" \
+        AGENTSTACK_RUNTIME_DIR="$STATE_DIR" run_to "$timeout" --grace "$grace" "$worker" "${submit_args[@]}" \
             2>"${diagnostic_file:-/dev/null}" || submit_rc=$?
         attempt="${diagnostic_file##*.}"
         if [[ -n "$diagnostic_file" ]]; then
@@ -1116,7 +1154,7 @@ deliver_worker() {
             result="submit_failed"
             if (( submit_rc == 3 )); then result="submit_deferred"; fi
             case "$submit_reason" in
-                input_not_found|pane_locked|pane_changed|editor_not_empty|editor_waiting|editor_changed|editor_compacting|paste_unavailable|load_buffer_failed|paste_failed|draft_not_confirmed|enter_failed|enter_not_confirmed|prior_delivery_unconfirmed|terminal_unavailable|submission_deadline|completion_mismatch|completion_unverified|notice_will_not_fit|notice_layout_changed) ;;
+                input_not_found|pane_locked|pane_changed|editor_not_empty|editor_waiting|editor_changed|editor_compacting|paste_unavailable|load_buffer_failed|paste_failed|draft_not_confirmed|enter_failed|enter_not_confirmed|prior_delivery_unconfirmed|terminal_unavailable|submission_deadline|completion_mismatch|completion_unverified|notice_will_not_fit|notice_layout_changed|delivery_cancelled|notice_erase_incomplete) ;;
                 *) submit_reason="$result" ;;
             esac
         else
@@ -1174,12 +1212,17 @@ deliver_worker() {
 }
 
 process_existing_signals() {
+    local next_heartbeat=$SECONDS
     bound_watcher_log
+    refresh_watch_sessions
     # Match both legacy (agents/{name}.signal) and per-message
     # (agents/{name}/{msg_id}.signal) layouts. find -name globs file names so
     # both layouts surface here; handle_signal_file disambiguates by parent dir.
     while IFS= read -r -d '' signal_file; do
-        write_heartbeat
+        if (( SECONDS >= next_heartbeat )); then
+            write_heartbeat
+            next_heartbeat=$((SECONDS + 1))
+        fi
         handle_signal_file "$signal_file"
     done < <(find "$SIGNALS_DIR" -name "*.signal" -type f -print0 2>/dev/null)
 }
@@ -1213,6 +1256,9 @@ if [[ -n "$watch_backend" ]]; then
         write_heartbeat
         if read "${read_args[@]}" -t 1 filepath <&3; then
             if [[ "$filepath" == *.signal ]]; then
+                if (( SECONDS - WATCH_SESSIONS_AT >= 2 )); then
+                    refresh_watch_sessions
+                fi
                 handle_signal_file "$filepath"
             fi
         fi
