@@ -277,7 +277,7 @@ state_should_attempt() {
 import json, re, stat, sys, time
 from pathlib import Path
 
-path, agent, msg_key, seconds, signal_file, report_absence = sys.argv[1:]
+path, agent, msg_key, seconds, signal_file, report_absence = (sys.argv[1:] + [""])[:6]
 cooldown = int(seconds)
 compound = f"{agent}:{msg_key}"
 try:
