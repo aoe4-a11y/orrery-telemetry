@@ -59,7 +59,7 @@ def route(tmp_path, monkeypatch):
         agent = next(a for a in agents if a.name == args['agent_name'])
         rows = asyncio.run(app._list_inbox(project, agent, args['limit'],
                             args['urgent_only'], args['include_bodies'],
-                            args.get('since_ts'), args.get('topic'), args.get('message_id')))
+                            args.get('since_ts'), args.get('topic'), message_id=args.get('message_id')))
         return {'result': {'structuredContent': {'result': rows}}}
 
     def proxy(name):

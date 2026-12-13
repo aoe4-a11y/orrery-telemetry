@@ -66,7 +66,7 @@ def test_existing_audit_generations_are_never_overwritten(tmp_path):
 @pytest.mark.parametrize('suffix',[' · 1 background terminal running · /ps to view · /stop to close',' · 2 background terminals running · /ps to view · /stop to close',' · 1 background t…'])
 def test_background_terminal_work_remains_visible(suffix):
     from dashboard import server
-    text='• Working (8s • esc to interrupt)'+suffix+'\n\n› \n\nGPT-6.1 Terra high · Context 100% left · /fixture\n? for shortcuts'
+    text='• Working (8s • esc to interrupt)'+suffix+'\n\n› \n\n  GPT-6.1 Terra high · Context 100% left · /fixture\n  ? for shortcuts'
     assert server._runtime_activity(text)[0]=='work'
 
 def test_claude_permissions_footer_keeps_idle_composer_current():

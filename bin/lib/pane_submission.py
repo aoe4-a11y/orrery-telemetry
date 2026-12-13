@@ -2751,7 +2751,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                                     return defer('refused', 'exit_identity_unpreserved')
                                 view = capture_input()
                                 if (not view or view.identity != before.identity or not confirmed_draft(view)
-                                        or (view.draft, view.selected_command) != choice or not can_continue()
+                                        or (view.editor, view.draft, view.selected_command) != choice
+                                        or not can_continue()
                                         or time.monotonic() >= end):
                                     return defer('refused', 'editor_changed')
                             key = 'Tab' if view.codex_queue_hint else 'C-m'
