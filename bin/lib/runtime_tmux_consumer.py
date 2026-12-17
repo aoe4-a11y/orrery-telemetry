@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import signal
 import stat
 import sys
 import tempfile
@@ -208,6 +209,22 @@ class _NotificationHandoff:
             self._save(state)
 
 
+@contextmanager
+def _defer_notice_termination():
+    """Let a notice erase finish or restore its composer before exiting."""
+    requested = False
+
+    def request_stop(_signum, _frame):
+        nonlocal requested
+        requested = True
+
+    previous = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        yield lambda: requested
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def main(argv):
     api=runpy.run_path(str(Path(__file__).with_name('runtime_tmux.py')))
     try:
@@ -251,11 +268,18 @@ def main(argv):
                     receipts = runpy.run_path(str(Path(__file__).with_name('mail_read_state.py')))
                     agent = notice.key.rsplit(':', 1)[0]
                     message_read = lambda: receipts['read_state'](agent, message_id)
-            result = consumer.submit_text(argv[1], text, on_wait=lambda reason: print(reason, file=sys.stderr),
-                                          notice=notice, message_read=message_read, **diagnostics,
-                                          **({'mail_target': mail_target} if mail_target is not None else {}),
-                                          **({'retry_pending': True} if retry_pending else {}),
-                                          **({'prepare_mcp': True} if prepare_mcp else {}))
+            def submit(**shutdown):
+                return consumer.submit_text(argv[1], text, on_wait=lambda reason: print(reason, file=sys.stderr),
+                                            notice=notice, message_read=message_read, **diagnostics, **shutdown,
+                                            **({'mail_target': mail_target} if mail_target is not None else {}),
+                                            **({'retry_pending': True} if retry_pending else {}),
+                                            **({'prepare_mcp': True} if prepare_mcp else {}))
+
+            if notice is None:
+                result = submit()
+            else:
+                with _defer_notice_termination() as cancel_requested:
+                    result = submit(cancel_requested=cancel_requested)
             return {'accepted':0,'refused':3,'unknown':4}[result]
         if argv and (argv[0] in ('attach','attach-session') or (argv[0]=='new-session' and '-A' in argv)):
             if argv[0]=='new-session' and consumer.transport.identity is None:
