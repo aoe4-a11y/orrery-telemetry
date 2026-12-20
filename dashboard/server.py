@@ -4214,6 +4214,49 @@ def _stalled_turn_fields(row: dict, now: float) -> dict:
     return fields
 
 
+def _seat_codex_model(pane_pid, process_tree):
+    """Read model and effort from the Codex process beneath this pane."""
+    pid = _agent_process_pid(pane_pid, process_tree, "codex-cli")
+    if not pid:
+        return "", ""
+    try:
+        result = subprocess.run(["ps", "-p", str(pid), "-o", "args="],
+                                capture_output=True, text=True, timeout=3)
+        args = shlex.split(result.stdout) if result.returncode == 0 else []
+        model = next((args[i + 1] for i, arg in enumerate(args[:-1])
+                      if arg == "--model"), "")
+        effort = next((arg.split("=", 1)[1] for arg in args
+                       if arg.startswith("model_reasoning_effort=")), "")
+        return model, effort
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "", ""
+
+def _seat_contract_tasks():
+    """Use the last contract row for each seat; unreadable titles fall back."""
+    latest = {}
+    try:
+        with open(os.path.expanduser("~/.agentstack/runtime/interplay/contracts.jsonl"), encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    if row.get("seat"):
+                        latest[row["seat"]] = row
+                except (ValueError, AttributeError):
+                    continue
+    except OSError:
+        return {}
+    tasks = {}
+    for seat, row in latest.items():
+        try:
+            with open(row["task_file"], encoding="utf-8") as stream:
+                title = stream.readline().strip().lstrip("# ").strip()
+            if row.get("id") and title:
+                tasks[seat] = f"{row['id']} — {title}"
+        except (OSError, KeyError, TypeError):
+            continue
+    return tasks
+
+
 @_with_registration_batch
 def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_history: bool = False,
                  rotation_evidence=None) -> list[dict]:
@@ -4230,6 +4273,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
         phase_start = now
 
     sessions = _display_tmux_state()
+    contract_tasks = _seat_contract_tasks()
     record_timing("tmux")
     try:
         mail_agents, mail_instr = agentmail_state(instruction_names=sessions)
@@ -4294,6 +4338,17 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
             reader_fields["reader_phase"] = "compacting"
             if phase[1]:
                 reader_fields["reader_phase_elapsed"] = phase[1]
+        # fleet: the Codex process argv is the authority for the running model (R-084 roster).
+        process_model, process_effort = _seat_codex_model(s.get("pane_pid"), process_tree) if (program or "").startswith("codex") else ("", "")
+        match = re.fullmatch(r"gpt-(\d+(?:\.\d+)?)-(sol|terra|luna|astra)", process_model, re.I)
+        process_display = (f"GPT {match.group(1)} {match.group(2).title()}"
+                           if match else _display_model(process_model))
+        if process_display and process_effort:
+            process_display += "・" + process_effort
+        model_fields = _agent_model_fields(rt.get("pane_model"), (m or {}).get("model_raw"), program,
+                                           registered_display=(m or {}).get("model"))
+        if process_display:
+            model_fields["model"] = process_display
         rows.append(
             {
                 "name": name,
@@ -4316,8 +4371,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "requested_name": substitutions.get(name, ""),
                 "cmd": s["cmd"],
                 "live": live,
-                **_agent_model_fields(rt.get("pane_model"), (m or {}).get("model_raw"), program,
-                                      registered_display=(m or {}).get("model")),
+                **model_fields,
                 "program": program,
                 "ctx_window": (rt.get("ctx_window") if program in harness_runtime.HARNESSES else
                                rt.get("ctx_window") or _ctx_window(
@@ -4327,7 +4381,7 @@ def build_agents(history_days: float | None = HISTORY_DAYS_DEFAULT, *, defer_his
                 "provider_stall": _provider_stall_view(name, s) if running else None,
                 "work_disp": rt.get("work_disp"),
                 "last_disp": rt.get("last_disp"),
-                "task": (m or {}).get("task", ""),
+                "task": contract_tasks.get(name) or (m or {}).get("task", ""),
                 "instruction": mail_instr.get(name),
                 "deliv": len(didx.get(name, [])),
                 "mail_active": m["last_active"] if m else None,
@@ -16751,16 +16805,23 @@ def _spawn_launch(payload: dict, request: dict, spec: SpawnLaunchSpec,
 _AGENT_PROCESS_NAMES = {"claude", "codex", "node", "agy"}
 
 
-def _tmux_session_env(session: str, key: str) -> str:
+def _tmux_session_env(session: str, key: str, *, require_read: bool = False) -> str:
     """Read one tmux session environment value without executing shell text."""
     if not _valid(session) or re.fullmatch(r"[A-Z0-9_]+", key or "") is None:
         return ""
     result = _tmux_run(['show-environment', '-t', f'={session}', key], capture_output=True, text=True, timeout=3)
     if result.returncode != 0:
+        missing = result.returncode == 1 and (result.stderr or "").strip() == f"unknown variable: {key}"
+        if require_read and not missing:
+            raise RuntimeError("tmux session environment unavailable")
         return ""
     line = (result.stdout or "").strip()
     prefix = f"{key}="
-    return line[len(prefix):] if line.startswith(prefix) else ""
+    if line.startswith(prefix):
+        return line[len(prefix):]
+    if require_read and line != f"-{key}":
+        raise RuntimeError("tmux session environment unrecognized")
+    return ""
 
 
 def _fresh_agent_process_pid(session: str, program: str | None) -> int | None:
@@ -16914,6 +16975,38 @@ def _write_exit_refusal_frame(session, reason, frame, *, harness=None):
                                      log_label="Exit refused")
 
 
+def _preserve_legacy_exit_identity(session, admit):
+    """Keep a guarded launch restartable using its existing cleanup veto."""
+    try:
+        journal = _tmux_session_env(session, 'AGENTSTACK_LAUNCH_JOURNAL', require_read=True)
+        name = _tmux_session_env(session, 'AGENTSTACK_LIFECYCLE_NAME', require_read=True)
+        if not journal and not name:
+            return admit()  # No legacy lifecycle owner for this launch.
+        if not journal or name != session:
+            return False
+
+        lifecycle = _runtime_runpy.run_path(str(Path(HOOKS_DIR) / 'seat_lifecycle.py'))
+        seat = lifecycle['Seat'](RUNTIME_DIR, session)
+        # Never wait on a concurrent restart while holding the pane lock.
+        with seat.locked(blocking=False):
+            if not admit():
+                return False
+            launch = seat.validate(journal, automatic=True)
+            if launch is None:
+                # An obsolete or already preserved launch cannot be cleaned
+                # up automatically. Still reject a journal for another seat.
+                try:
+                    seat.load(journal)
+                except FileNotFoundError:
+                    pass
+                return admit()
+            launch['preserve'] = True
+            lifecycle['atomic_json'](Path(journal), launch)
+            return admit()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
 def _do_exit(session: str, *, sessions=None, verified_program=None, expected_start=_TOOLS_UNSET) -> dict:
     """running/finished エージェントに `/exit` を送り、Claude を graceful exit させる。
 
@@ -16967,7 +17060,49 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
     # measured `agy` PID, and leave the bash runner alive so it can report,
     # release reservations, retire the child, and clean transient state.
     program = verified_program or _agent_program(session)
+    # Versioned precondition: an older server rejects it as a malformed
+    # expected_start. Ordinary operator exits keep their original policy.
+    finish = re.fullmatch(r"finish3:([a-f0-9]{64}):([a-f0-9]{64}):([0-9]{1,11}):([A-Za-z0-9][A-Za-z0-9_.-]{0,79}):([0-9]{1,11})",
+                          expected_start) if isinstance(expected_start, str) else None
+    if finish:
+        if (program not in _CODEX_PROGRAMS or target.get("program") != program
+                or target.get("attached")
+                or hashlib.sha256(session.encode()).hexdigest() ==
+                    "2e04a1384a51ad65c48061371c97c902cddb8411d04e63de5661218a2b8e044e"):
+            return {"ok": False, "error": "finish target changed"}
+        expected_start = finish[1]
+
+    def finish_admit(entering):
+        if not entering:
+            return True
+        try:
+            import stat
+            root = Path.home() / "Work/scratch"
+            if root.is_symlink() or root.parent.is_symlink():
+                return False
+            for station in root.iterdir():
+                mode = station.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    return False
+                if stat.S_ISDIR(mode):
+                    try:
+                        (station / session).lstat()
+                    except FileNotFoundError:
+                        continue
+                    return False
+            result = subprocess.run([str(Path(RUNTIME_DIR).parent / "bin/agentstack-reap-idle-seats"),
+                                     "--attribute", session, "--finish-since", finish[3], finish[4], finish[5]],
+                                    capture_output=True, timeout=5)
+            return result.returncode == 0 and not result.stderr and result.stdout == b"finish-quiet\n"
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     def same_launch():
+        if finish:
+            marker = live.get("codex_launch_id")
+            if (not isinstance(marker, str) or not re.fullmatch(r"[a-f0-9]{32}", marker)
+                    or _tmux_session_env(session, "AGENTSTACK_CODEX_LAUNCH_ID") != marker):
+                return False
         return expected_start is _TOOLS_UNSET or _expected_action_launch(
             session, expected_start, target.get("program") or program)
     if not same_launch():
@@ -17029,12 +17164,21 @@ def _do_exit(session: str, *, sessions=None, verified_program=None, expected_sta
     interrupt_key = None
     if verified_program in harness_runtime.HARNESSES:
         interrupt_key = "C-c" if program == "hermes" else "Escape"
+    def admitted():
+        return observed_target() == observed and same_launch()
+
+    before_exit = None
+    if program in _CODEX_PROGRAMS or (program or '').startswith('claude'):
+        before_exit = lambda: _preserve_legacy_exit_identity(session, admitted)
     error, interrupted = _MODE_API['runtime_tmux_api']()['submit_terminal_exit'](
         lambda *args, **kwargs: _tmux_run(list(args), timeout=3, capture_output=True, text=True, **kwargs),
-        lambda: observed_target() == observed and same_launch(), pane, interrupt_key=interrupt_key,
+        admitted, pane, interrupt_key=interrupt_key,
         activity=lambda screen: harness_activity.parse_activity(screen, program),
-        on_refusal=lambda reason, frame: _write_exit_refusal_frame(
-            session, reason, frame, harness=program))
+        on_refusal=None if finish else lambda reason, frame: _write_exit_refusal_frame(
+            session, reason, frame, harness=program),
+        seat=session, supervisor_state=Path(RUNTIME_DIR) / 'supervisor-state.json',
+        before_exit=before_exit, codex_seat=program in _CODEX_PROGRAMS,
+        **({"finish_state": finish[2], "on_submit_key": finish_admit} if finish else {}))
     if error:
         return {"ok": False, "error": error}
     if interrupted:
@@ -20155,6 +20299,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/computer-use") and path in _screen_http().PATHS:
             _screen_http().respond(self, path, RUNTIME_DIR, HOOKS_DIR)
+            return
+        if (path == "/api/exit" and self.headers.get("X-Finish-Exit") is not None
+                and (GLOBAL_MODE or FRESH_MODE)):
+            self._send(409, b'{"ok":false,"error":"legacy_required"}', "application/json")
             return
         if GLOBAL_MODE:
             try:

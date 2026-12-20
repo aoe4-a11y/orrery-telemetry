@@ -680,8 +680,15 @@ def terminal_exit_guard(view, plain, *, activity=None, modal_activity=None,
 
 
 def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=None, on_refusal=None,
-                         on_submit_key=None):
-    """Authorize the submission key before dispatch and report a proven guard refusal."""
+                         on_submit_key=None, seat=None, supervisor_state=None, before_exit=None,
+                         codex_seat=False, finish_state=None):
+    """Authorize the submission key before dispatch and report a proven guard refusal.
+
+    fleet DV-97: an owned supervisor notice is erased under the pane lock before
+    /exit, and a Codex seat waits for a quiet composer before the paste.
+    """
+    if codex_seat:
+        interrupt_key = None
     submission = module_api('pane_submission')
     modal_activity = module_api('terminal_state')['current_modal_activity']
     entered = interrupted = prepared = running = False
@@ -689,66 +696,130 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
     last_capture = refused_capture = None
     last_view_has_generation = last_view_editor = None
     refused_has_generation = refused_editor = None
+    sampled_rows = sampled_input = quiet_rows = None
+    paste_started = False
 
-    def guarded_command(*args, **kwargs):
-        nonlocal entered, running, last_capture
+    def guarded_command(*args, cleanup=False, sample_notice=False, **kwargs):
+        nonlocal entered, running, last_capture, sampled_rows, sampled_input, paste_started
         nonlocal last_view_has_generation, last_view_editor
-        if on_refusal and args[0] == 'display-message':
+        if args[0] != 'display-message':
+            if args[0] == 'paste-buffer':
+                paste_started = True
+            key = None
+            if len(args) == 4 and args[:3] == ('send-keys', '-t', pane):
+                key = args[3]
+            elif (len(args) == 7 and args[:4] == ('if-shell', '-F', '-t', pane)
+                  and args[6] == f"display-message -p {submission['KEY_REFUSED']}"):
+                if args[5] in (f'send-keys -t {pane} C-m', f'send-keys -t {pane} Tab'):
+                    key = args[5].rsplit(' ', 1)[1]
+            result = command(*args, **kwargs)
+            if not result.returncode and key in ('C-m', 'Tab'):
+                if (result.stdout or '').strip() == submission['KEY_REFUSED']:
+                    if on_submit_key is not None and args[0] == 'if-shell':
+                        on_submit_key(False)
+                elif key == 'C-m':
+                    entered = True
+            return result
+
+        if on_refusal:
             last_capture = None
-        key = None
-        if len(args) == 4 and args[:3] == ('send-keys', '-t', pane):
-            key = args[3]
-        elif (len(args) == 7 and args[:4] == ('if-shell', '-F', '-t', pane)
-              and args[6] == f"display-message -p {submission['KEY_REFUSED']}"):
-            if args[5] in (f'send-keys -t {pane} C-m', f'send-keys -t {pane} Tab'):
-                key = args[5].rsplit(' ', 1)[1]
         result = command(*args, **kwargs)
-        if not result.returncode and key in ('C-m', 'Tab'):
-            if (result.stdout or '').strip() == submission['KEY_REFUSED']:
-                if on_submit_key is not None and args[0] == 'if-shell':
-                    on_submit_key(False)
-            elif key == 'C-m':
-                entered = True
-        if args[0] == 'display-message' and not result.returncode:
-            capture = submission['capture_text'](result.stdout or '', verify=args.count(';') == 2)
-            if capture is None:
+        if result.returncode:
+            return result
+        capture = submission['capture_text'](result.stdout or '', verify=args.count(';') == 2)
+        if capture is None:
+            return subprocess.CompletedProcess(args, 1, '', '')
+        metadata, screen = capture
+        fields = metadata.split('\t')
+        # Record the raw refusal frame before parsing, so a parser failure
+        # cannot lose the evidence that was just captured.
+        if on_refusal and len(fields) in (11, 12, 13):
+            width, height = fields[10:12] if len(fields) == 13 else fields[-2:]
+            if (fields[2] == pane
+                    and all(value.isdigit() for value in (width, height, fields[4], fields[5], fields[6]))):
+                last_capture = dict(pane=pane, width=int(width), height=int(height),
+                                    cursor_x=int(fields[6]), cursor_y=int(fields[4]),
+                                    pane_in_mode=int(fields[5]), ansi=screen)
+        lines = screen.splitlines()
+        view = submission['frame'](metadata, lines, pane)
+        # A return must never erase a supervisor notice, nor follow a turn
+        # which completed between dispatch and admission under the pane lock.
+        if finish_state is not None and not paste_started:
+            if (not view or not view.empty or not view.has_output_generation
+                    or hashlib.sha256(view.key_state.encode()).hexdigest() != finish_state):
                 return subprocess.CompletedProcess(args, 1, '', '')
-            metadata, screen = capture
-            fields = metadata.split('\t')
-            # Record the raw refusal frame before parsing, so a parser failure
-            # cannot lose the evidence that was just captured.
-            if on_refusal and len(fields) in (11, 12, 13):
-                width, height = fields[10:12] if len(fields) == 13 else fields[-2:]
-                if (fields[2] == pane
-                        and all(value.isdigit() for value in (width, height, fields[4], fields[5], fields[6]))):
-                    last_capture = dict(pane=pane, width=int(width), height=int(height),
-                                        cursor_x=int(fields[6]), cursor_y=int(fields[4]),
-                                        pane_in_mode=int(fields[5]), ansi=screen)
-            lines = screen.splitlines()
-            view = submission['frame'](metadata, lines, pane)
-            last_view_has_generation = (bool(view.has_output_generation)
-                                        if view is not None else None)
-            last_view_editor = view.editor if view is not None else None
-            plain = [submission['SGR'].sub('', line) for line in lines]
-            state = activity('\n'.join(plain)) if activity else None
-            running = bool(view and view.running) or state == 'work'
-            refused = terminal_exit_guard(
-                view, plain, activity=activity, modal_activity=modal_activity,
-                interrupt_key=interrupt_key, prepared=prepared, running=running, state=state)
-            if refused:
+        last_view_has_generation = (bool(view.has_output_generation)
+                                    if view is not None else None)
+        last_view_editor = view.editor if view is not None else None
+        plain = [submission['SGR'].sub('', line) for line in lines]
+        state = activity('\n'.join(plain)) if activity else None
+        # A Codex queue hint can appear before its status row redraws.
+        observed_running = bool(view and (view.running or view.codex_queue_hint)) or state == 'work'
+        if not cleanup:
+            running = observed_running
+        refused = terminal_exit_guard(
+            view, plain, activity=activity, modal_activity=modal_activity,
+            interrupt_key=None, prepared=False, running=False, state=state)
+        if refused or (codex_seat and view.editor != 'codex'):
+            return subprocess.CompletedProcess(args, 1, '', '')
+        if sample_notice:
+            sampled_input = fields[4], fields[6], tuple(lines)
+            return result
+        codex_empty = view.editor == 'codex' and view.empty
+        if codex_empty:
+            # An empty Codex composer has its caret on the prompt row.
+            sampled_rows = tuple(lines[:int(fields[4])])
+        if not paste_started and quiet_rows is not None:
+            if (not codex_empty or sampled_rows != quiet_rows or view.redrawing
+                    or view.bottom_clipped or view.codex_queue_hint):
+                running = True
                 return subprocess.CompletedProcess(args, 1, '', '')
+        elif codex_empty and not paste_started and not interrupt_key:
+            # The locked pre-paste check handles working/idle transitions.
+            return result
+        if observed_running and not (cleanup or (interrupt_key and not prepared)):
+            return subprocess.CompletedProcess(args, 1, '', '')
         return result
 
+    def wait_for_quiet(before):
+        nonlocal quiet_rows
+        if before.editor != 'codex':
+            return True
+        def sample():
+            view = submission['capture'](guarded_command, pane)
+            return view, sampled_rows, running
+
+        if not submission['wait_for_quiet_input'](sample, before, admit=admit):
+            return False
+        quiet_rows = sampled_rows
+        return True
+
+    def wait_before_notice_erase(before):
+        def observe(*args, **kwargs):
+            return guarded_command(*args, sample_notice=True, **kwargs)
+
+        def sample():
+            view = submission['capture'](observe, pane)
+            return view, sampled_input, running
+
+        return submission['wait_for_quiet_input'](sample, before, admit=admit)
+
+    def supervisor_notice(view):
+        return submission['owned_supervisor_notice'](
+            view, seat=seat, state_path=supervisor_state, allow_prefix=True)
+
     def admitted():
-        nonlocal interrupted, prepared
+        nonlocal interrupted, prepared, interrupt_key
         if not admit():
             return False
         if interrupt_key and not prepared:
             view = submission['capture'](guarded_command, pane)
-            if not view or not view.empty:
+            if not view or (not view.empty and (running or not supervisor_notice(view))):
                 return False
             prepared = True
-            if running:
+            if view.editor == 'codex':
+                interrupt_key = None
+            elif running:
                 if command('send-keys', '-t', pane, interrupt_key).returncode:
                     return False
                 interrupted = True
@@ -782,17 +853,27 @@ def submit_terminal_exit(command, admit, pane, *, interrupt_key=None, activity=N
 
     status = submission['submit'](guarded_command, admitted, pane, '/exit', on_wait=on_wait,
                                   discard_unsubmitted=True,
-                                  before_submit_key=prepare_submit_key if on_submit_key is not None else None)
+                                  before_submit_key=prepare_submit_key if on_submit_key is not None else None,
+                                  discard_supervisor_notice=supervisor_notice if finish_state is None else None,
+                                  allow_matching_draft=False, before_submit=before_exit, before_paste=wait_for_quiet,
+                                  before_notice_erase=wait_before_notice_erase,
+                                  restore_notice_caret=lambda view: submission['restore_supervisor_caret'](
+                                      command, pane, view, admit=admit),
+                                  discard_command=lambda *args, **kwargs: guarded_command(*args, cleanup=True, **kwargs))
     if entered:
         return None, interrupted
     if on_refusal:
         on_refusal(reason, refused_capture)
+    if reason == 'notice_erase_incomplete':
+        return "A supervisor notice could not be cleared. Check the terminal before trying Exit again.", interrupted
     if status == 'unknown':
         return EXIT_COMMAND_UNCONFIRMED, interrupted
     if reason == 'pane_locked':
         return "The agent input is in use. Try Exit again.", interrupted
-    if running:
+    if running or reason == 'agent_working':
         return "The agent is working. Wait for its input prompt and try Exit again.", interrupted
+    if reason == 'exit_identity_unpreserved':
+        return "Cannot preserve this launch for restart. Try Exit again.", interrupted
     if (reason == 'completion_generation_unavailable'
             and refused_has_generation is False
             and refused_editor in {'agy', 'claude', 'codex', 'hermes'}):

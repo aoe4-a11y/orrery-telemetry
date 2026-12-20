@@ -25,6 +25,28 @@ import uuid
 _CONTRACT = None
 _INSTRUCTION_ENGINE = Path(__file__).with_name('instruction_blocks.py')
 _INSTRUCTION_API = None
+_CODEX_GIT_GUARD_TRIAL = 'AGENTSTACK_CODEX_GIT_GUARD_TRIAL'
+
+
+def native_seat_environment():
+    """Keep a parent Codex's Git and shell hooks out of transport and sibling seats."""
+    env = dict(os.environ)
+    guard_dirs = {str(Path.home() / '.agentstack' / 'bin' / name)
+                  for name in ('git-guard', 'git-guard-rollout')}
+    if 'PATH' in env:
+        env['PATH'] = os.pathsep.join(part for part in env['PATH'].split(os.pathsep)
+                                      if part not in guard_dirs)
+    for key, suffix, saved in (
+        ('ZDOTDIR', '/zsh', '_AGENTSTACK_GIT_GUARD_ZDOTDIR'),
+        ('BASH_ENV', '/bash-env', '_AGENTSTACK_GIT_GUARD_BASH_ENV'),
+    ):
+        if env.get(key) in {path + suffix for path in guard_dirs}:
+            env.pop(key)
+            if saved in env:
+                env[key] = env[saved]
+            env.pop(saved, None)
+    env.pop(_CODEX_GIT_GUARD_TRIAL, None)
+    return env
 
 
 def instruction_api():
@@ -917,7 +939,8 @@ class RuntimeDelivery(RuntimeFiles):
         if before is not None:tmux['validate_socket'](path)
         def invoke(command):
             return subprocess.run(['tmux','-S',str(path),*command],capture_output=True,text=True,
-                timeout=5,env={k:v for k,v in os.environ.items() if k not in ('TMUX','TMUX_PANE','NO_COLOR')})
+                timeout=5,env={k:v for k,v in native_seat_environment().items()
+                               if k not in ('TMUX','TMUX_PANE','NO_COLOR')})
         stale=False
         if before is not None and args and args[0]=='new-session':
             probe=invoke(('list-sessions','-F','#{session_name}'))
@@ -950,12 +973,30 @@ class RuntimeDelivery(RuntimeFiles):
             return []
         return reply.stdout.splitlines()
 
+    def memory_admit(self):
+        # R-183 also covers global launch/retry/provider-exec entry points.
+        home=Path(self.client.config.get('agentstack_home',str(Path.home()/'.agentstack')))
+        env=dict(os.environ,AGENTSTACK_RUNTIME_DIR=str(home/'runtime'))
+        if not (home/'bin/agentstack-memory-budget').exists() and env.get('AGENTSTACK_FLEET_COMPAT') != '1':
+            return
+        try:
+            result=subprocess.run([str(home/'bin/agentstack-memory-budget'),'admit'],
+                capture_output=True,text=True,timeout=20,env=env)
+        except (OSError,subprocess.SubprocessError):
+            print('memory admission refused: measurement unavailable',file=sys.stderr)
+            raise SystemExit(75)
+        if result.returncode:
+            print((result.stderr.strip().splitlines() or ['memory admission refused'])[0],file=sys.stderr)
+            raise SystemExit(result.returncode)
+
     def create_wrapper(self,row,provider_session_id=None):
+        self.memory_admit()
         args=[sys.executable,str(Path(__file__).with_name('runtime_client.py')),'--context',str(self.client.path),'--',
               'execute-launch',row['launch_id'],row['receipt_nonce']]
         if provider_session_id:args.append(provider_session_id)
         try:
-            result=self.launch_command('new-session','-d','-s',self.client.identity['name'],'-c',row['cwd'],'exec '+__import__('shlex').join(args))
+            result=self.launch_command('new-session','-d','-s',self.client.identity['name'],'-c',row['cwd'],
+                                       'exec '+__import__('shlex').join(args))
         except (OSError,subprocess.SubprocessError):
             # Delivery of the command is uncertain. Retain this launch/nonce;
             # never turn a lost acknowledgement into a fresh launch.
@@ -1005,6 +1046,7 @@ class RuntimeDelivery(RuntimeFiles):
             return {'ok':True,'launch_id':row['launch_id'],'prepared':True,'runtime_ready':False,'phase':'gated','reason':None}
 
     def start(self, provider, cwd, *, detached=False, launch_kind='startup', provider_session_id=None):
+        self.memory_admit()
         c=self.client
         if provider=='gemini' and (not c.outputs['child'].exists() or not c.outputs['task'].exists()):self.fail('GEMINI_INTERACTIVE_RUNTIME_UNSUPPORTED')
         if provider=='codex':self.codex_trust()
@@ -1054,7 +1096,7 @@ class RuntimeDelivery(RuntimeFiles):
             if not birth or birth=='absent':self.fail('SESSION_LIVENESS_UNKNOWN')
             row.update(phase='exec-unknown',execution={'runner':{'pid':os.getpid(),'process_start':birth},'outcome':{'state':'pending','returncode':None}})
             self.save(self.launch_path,row,'launch_intent')
-            env=dict(os.environ)
+            env=native_seat_environment()
             env.pop('NO_COLOR',None)
             for key in ('AGENTSTACK_PROJECT_KEY','PROJECT_KEY','PARENT_AGENT','CHILD_REGISTRATION_TOKEN','MCP_AGENT_MAIL_TOKEN','AGENTSTACK_PROXY_TOKEN_FILE','AGENTSTACK_PROXY_AGENT_NAME','AGENTSTACK_PROXY_STANDALONE'):
                 env.pop(key,None)
@@ -1134,6 +1176,7 @@ class RuntimeDelivery(RuntimeFiles):
         return code if code>=0 else 128-code
 
     def exec_provider(self,launch_id,nonce,provider_session_id=None):
+        self.memory_admit()
         """Internal exec child: only a direct child of the recorded live runner."""
         c=self.client
         with c.operation_mutex():
@@ -1143,7 +1186,10 @@ class RuntimeDelivery(RuntimeFiles):
                     or runner.get('pid')!=os.getppid() or self.api['process_start'](os.getppid())!=runner.get('process_start')):
                 self.fail('LAUNCH_RECEIPT_MISMATCH')
             args=self.provider_command(row,provider_session_id)
-        env=dict(os.environ);env['AGENTSTACK_PROVIDER_PID']=str(os.getpid())
+        env=native_seat_environment();env['AGENTSTACK_PROVIDER_PID']=str(os.getpid())
+        if row['provider'] == 'codex':
+            launcher = Path.home() / '.agentstack' / 'bin' / 'git-guard-rollout' / 'launch'
+            args = [str(launcher), *args]
         os.chdir(row['cwd']);os.execvpe(args[0],args,env)
 
     def run_gemini(self, args, env, row):
@@ -1586,8 +1632,20 @@ class RuntimeDelivery(RuntimeFiles):
             def admitted():
                 current=self.tmux_target()
                 return bool(current and current[0].path==transport.path and current[1]==matched[1])
-            submit=self.api['runtime_tmux_api']()['module_api']('pane_submission')['submit']
-            result=submit(transport.command,admitted,target,prepared['notification'])
+            module = self.api['runtime_tmux_api']()['module_api']
+            submission = module('pane_submission')
+            state_path = Path(self.client.config['agentstack_home']) / 'runtime' / 'supervisor-state.json'
+            def report_refusal(reason):
+                if reason == 'notice_erase_incomplete':
+                    print(reason, file=sys.stderr)
+
+            result = submission['submit'](
+                transport.command, admitted, target, prepared['notification'], on_wait=report_refusal,
+                discard_supervisor_notice=lambda view: submission['owned_supervisor_notice'](
+                    view, seat=matched[1]['session'], state_path=state_path),
+                discard_notice_modal=module('terminal_state')['current_modal_activity'],
+                restore_notice_caret=lambda view: submission['restore_supervisor_caret'](
+                    transport.command, target, view, admit=admitted))
             return self.callback(mid,prepared['attempt_id'],confirmed=result=='accepted',known_failure=result=='refused')
         except (OSError,RuntimeError,subprocess.TimeoutExpired):
             return self.callback(mid,prepared['attempt_id'])

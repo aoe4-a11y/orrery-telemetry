@@ -254,6 +254,7 @@ class AgentMailClient:
         since_ts: str | None = None,
         topic: str | None = None,
         since_id: int | None = None,
+        message_id: int | None = None,
     ) -> list[dict[str, Any]]:
         if not valid_inbox_cursor(since_id):
             raise AgentMailError(INBOX_CURSOR_ERROR)
@@ -268,6 +269,10 @@ class AgentMailClient:
         _put_optional(arguments, "since_ts", since_ts)
         _put_optional(arguments, "topic", topic)
         _put_optional(arguments, "since_id", since_id)
+        if message_id is not None:
+            if "message_id" not in self._advertised_parameters("fetch_inbox"):
+                raise AgentMailError("mail server does not support exact message retrieval; deploy the matching mail server before using message_id")
+            arguments["message_id"] = message_id
         value = self._call_tool("fetch_inbox", arguments)
         if isinstance(value, dict) and set(value) == {"result"}:
             value = value["result"]

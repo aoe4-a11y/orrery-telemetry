@@ -170,7 +170,8 @@ class LegacyConsumer:
         return f'{int(bool(screen.returncode))}|{int(gemini)}|{identity}\n{screen.stdout or ""}'
 
     def submit_text(self,pane,text,*,on_wait=None,notice=None,prepare_mcp=False,on_owned_draft=None,on_trace=None,
-                    on_draft_failure=None,retry_pending=False,message_read=None,mail_target=None):
+                    on_draft_failure=None,retry_pending=False,message_read=None,mail_target=None,
+                    cancel_requested=None):
         if not re.fullmatch(r'%[0-9]+',pane):
             return 'refused'
         target_changed = False
@@ -195,15 +196,21 @@ class LegacyConsumer:
 
         def admitted():
             current = self.admission(pane,'input')
+            # fleet DV-97: without a Mail target the admission must stay identical.
             return (bool(current)
-                    and (mail_target is None or current['state_sha256'] == initial['state_sha256'])
+                    and (current == initial if mail_target is None
+                         else current['state_sha256'] == initial['state_sha256'])
                     and (notice is None or notice.current()))
 
         def command(*args, **kwargs):
             nonlocal target_changed
             if args[0] in {'paste-buffer', 'send-keys', 'if-shell'}:
                 if notice is not None and not notice.current():
-                    return subprocess.CompletedProcess(args, 1, '', '')
+                    # fleet DV-97: a handoff may expire during the erase probe.
+                    # Restore the caret only if this is still the original pane.
+                    restoring_caret = args == ('send-keys', '-t', pane, 'Right')
+                    if not restoring_caret or self.admission(pane, 'input') != initial:
+                        return subprocess.CompletedProcess(args, 1, '', '')
                 if mail_target is not None:
                     # Check membership in the tmux server at the effect. A pane
                     # can move after admission without changing its ID or PID.
@@ -219,8 +226,19 @@ class LegacyConsumer:
                     return result
             return self.transport.command(*args, **kwargs)
 
-        return self.tmux['module_api']('pane_submission')['submit'](
-            command,admitted,pane,text,on_wait=report_wait if mail_target is not None else on_wait,
+        submission = self.tmux['module_api']('pane_submission')
+        recovery = {}
+        if notice is not None:
+            seat = initial['panes'][0]['session']
+            recovery = dict(
+                discard_supervisor_notice=lambda view: submission['owned_supervisor_notice'](
+                    view, seat=seat, state_path=notice.state.with_name('supervisor-state.json')),
+                discard_notice_modal=self.tmux['module_api']('terminal_state')['current_modal_activity'],
+                restore_notice_caret=lambda view: submission['restore_supervisor_caret'](
+                    command, pane, view, admit=lambda: self.admission(pane, 'input') == initial),
+            )
+        return submission['submit'](
+            command,admitted,pane,text,on_wait=report_wait if mail_target is not None else on_wait,**recovery,
             claim_handoff=notice.claim if notice is not None else None,
             **({'enter_handoff': notice} if notice is not None else {}),
             **({'on_owned_draft': on_owned_draft} if on_owned_draft is not None else {}),
@@ -228,6 +246,7 @@ class LegacyConsumer:
             **({'on_draft_failure': on_draft_failure} if on_draft_failure is not None else {}),
             **({'retry_pending': True} if retry_pending else {}),
             **({'prepare_mcp': True} if prepare_mcp else {}),
+            **({'cancel_requested': cancel_requested} if cancel_requested is not None else {}),
             **({'message_read': message_read} if message_read is not None else {}))
 
     def admitted_argv(self,args,*,_creation=None):

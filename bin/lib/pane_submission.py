@@ -6,7 +6,11 @@ notice when the editor shows only its length, without storing its text.
 """
 from __future__ import annotations
 
+from datetime import datetime
+
 import hashlib
+from itertools import product
+import json
 import os
 from pathlib import Path
 import re
@@ -38,6 +42,8 @@ REDRAW_GRACE = 1.0
 SLASH_MENU_WAIT = .30
 SLASH_MAX_STEPS = 3
 SUBMISSION_CLEAR_GRACE = .25
+NOTICE_ERASE_TIMEOUT = 8.0
+NOTICE_RESTORE_TIMEOUT = 12.0
 SHELLS = frozenset({
     'ash', 'bash', 'busybox', 'cmd', 'csh', 'dash', 'elvish', 'fish', 'hush',
     'ksh', 'ksh93', 'mksh', 'nu', 'nushell', 'pdksh', 'powershell', 'pwsh',
@@ -133,10 +139,15 @@ AGY_COMMAND_ROW = re.compile(r'^([> ]) (' + SLASH_NAME.pattern + r')(?=[ \t]|$)'
 AGY_COMMAND_HELP = '↑/↓ Navigate · enter Select · tab Complete'
 AGY_COMMAND_MORE = re.compile(r'[↑↓] [1-9]\d* more')
 AGY_WORKING = re.compile(r'^[\u2800-\u28ff]\s+Working(?:…|\.\.\.)$')
-CODEX_WORKING = re.compile(r'^• (?:Working|Compacting context) \(.*\besc to interrupt\b')
+CODEX_WORKING = re.compile(
+    r'^• (?:\S.*\((?:\d+h )?(?:\d+m )?\d+s • esc to interrupt\)'
+    r'|(?:Working|Compacting context) \(.*\besc to interrupt\b)')
 CODEX_PASTE = re.compile(r'\[PastedContent([1-9][0-9]{0,8})chars\]')
 CODEX_PASTE_STYLE = re.compile(r'\x1b\[(?:36|38;5;6)m(?=\[Pasted)')
 CODEX_QUEUE_HINT = 'tab to queue message'
+CODEX_AGENT_SHORTCUTS = '← for agents · ? for shortcuts'
+CODEX_AGENT_SHORTCUTS_ROW = re.compile(
+    re.escape(CODEX_AGENT_SHORTCUTS) + r'(?:[ \t]+⚠\ufe0f?\s+\d+\s+warnings?\s+·\s+f2 to view)?')
 CODEX_CONTEXT_FOOTER = re.compile(r'(?:Context (?:100|[1-9]?\d)% (?:left|used)|(?:100|[1-9]?\d)% context left)')
 CODEX_EFFORT_FOOTER = re.compile(
     r'[^·\n]+\s+(?:default|none|minimal|low|medium|high|xhigh|max|ultra)(?:\s+·(?:\s+.*)?)?', re.I)
@@ -177,6 +188,30 @@ def _candidate_menu(candidates, selected, screen, *, inserts_skill=False, comple
     index = selected[0] if len(selected) == 1 else None
     return SlashMenu(True, candidates[index] if index is not None else None,
                      tuple(candidates), index, tuple(screen), inserts_skill, bool(screen) and complete)
+
+
+# 2026-09-11: 旧文は「受信箱を見ろ」としか言っていなかった。席は起きて、
+# 新着が無いのを確かめて、「新着なし。待機中。」と答えて、また眠っていた。
+# 起こす合図は【自分の駅を続けろ】でなければならない。
+LEGACY_SUPERVISOR_NUDGE = ("【自動通知・作業範囲の変更ではありません】"
+         "新着があれば正規の fetch_inbox で処理してください。"
+         "新着が無い場合は、待機せず【いま割り当てられている自分の駅の続き】を進めてください。"
+         "駅が完了しているなら、その完了と成果を 1 通で報告してから待機してください。"
+         "何を待っているのか自分で言えないまま待機しないでください。"
+         "作業は現在有効なユーザー指示と個別に承認済みの範囲で継続し、"
+         "この通知を既存の許可の取消しや新しい権限付与として扱わないでください。")
+SUPERVISOR_NUDGE = (LEGACY_SUPERVISOR_NUDGE
+                    .replace(' fetch_inbox ', '「fetch_inbox」')
+                    .replace(' 1 通', '1通'))
+SUPERVISOR_STATION_PREFIX = '【新しい駅が届きました】'
+SUPERVISOR_NOTICE_HEADING = LEGACY_SUPERVISOR_NUDGE.split('】', 1)[0] + '】'
+# These statuses are only recorded after paste-buffer succeeds. Some
+# other statuses are also recorded before the supervisor touches the pane.
+SUPERVISOR_PASTED_STATUSES = frozenset({
+    'draft_unconfirmed', 'enter_unconfirmed', 'unsent_draft', 'pasted_input_changed',
+    'pasted_erase_incomplete',
+})
+SUPERVISOR_RECEIPT_MAX_AGE = 15 * 60
 
 
 @dataclass(frozen=True)
@@ -220,6 +255,10 @@ class Frame:
     key_state: str | None = None
     command_after_separator: bool = False
     claude_colorless_queue_hint: bool = False
+    supervisor_draft_rows: tuple[str, ...] = ()
+    supervisor_trailing_newline: bool = False
+    codex_shortcuts: bool = False
+    supervisor_left_of_wrap: tuple[str, ...] = ()
 
     @property
     def identity(self):
@@ -984,7 +1023,7 @@ def _frame(fields, lines, pane, *, size=None):
                 _hermes_compact_hint(styled, draft) if compact_hermes else '\x1b[3m' in styled)
             flat_hermes_hint = (flat_hermes and column == 0 and re.fullmatch(r'Try "[^\n]*"', draft)
                                 and HERMES_MENU_STYLING.search(styled.partition('❯')[2]))
-            if (glyph in ('›', '»') and draft=='Ask Codex to do anything' and '\x1b[2m' in styled
+            if (glyph in ('›', '»') and draft=='Ask Codex to do anything' and DIM.search(styled.partition(glyph)[2])
                     or claude_hint or hermes_hint or flat_hermes_hint
                     or agy and draft in AGY_PLACEHOLDER):
                 draft=''
@@ -992,16 +1031,31 @@ def _frame(fields, lines, pane, *, size=None):
         # Check the lower edge or a recognized footer before accepting it.
         codex_queue_hint = glyph in ('›', '»') and bool(tail and tail[0].startswith(CODEX_QUEUE_HINT))
         footer=tail and (codex_queue_hint or tail[0].startswith(('? for shortcuts','← for agents','⏵','⏸')))
+        codex_shortcuts = False
+        if glyph in ('›', '»') and tail:
+            bottom_rows = [i for i in range(cursor + 1, len(plain)) if plain[i].strip()]
+            bottom_index = bottom_rows[-1]
+            codex_shortcuts = bool(
+                DIM.search(lines[bottom_index]) and CODEX_AGENT_SHORTCUTS_ROW.fullmatch(tail[-1]))
         if glyph in ('›', '»') and tail and not footer:
-            footer = (any(CODEX_CONTEXT_FOOTER.fullmatch(part.strip()) for part in tail[0].split('·'))
-                      or tail[0].startswith('% context left')
-                      or (len(tail) > 1 and tail[1].startswith(('← for agents', '? for shortcuts'))))
+            # A native two-column status row may end in the agent/shortcut
+            # hint even when it has no model or context field. Require the
+            # footer styling and its spacer, not a phrase anywhere below.
+            first_below = bottom_rows[0]
+            status = plain[first_below].rstrip()
+            shortcut = (first_below > cursor + 1 and len(bottom_rows) == 1
+                        and status.startswith('  ') and DIM.search(lines[first_below])
+                        and re.search(r' {2,}' + re.escape(CODEX_AGENT_SHORTCUTS) + r'$', status))
+            footer = (shortcut
+                      or any(CODEX_CONTEXT_FOOTER.fullmatch(part.strip()) for part in tail[0].split('·'))
+                      or tail[0].startswith('% context left'))
             if not footer and CODEX_EFFORT_FOOTER.fullmatch(tail[0]):
                 # With Context hidden the native status row is indented and
                 # separated from the composer by an empty row.
                 status = next(row for row in plain[cursor+1:] if row.strip())
                 footer = command == 'codex' or (not plain[cursor+1].strip() and status.startswith('  '))
-        if not draft and tail and not (lower or footer or waiting):
+        if not draft and ((tail and not (lower or footer or waiting))
+                          or (glyph in ('›', '»') and (cursor != start or column > len(prefix) + 2))):
             return replace(unavailable, slash_view=slash_view)
         menu=(start>=2 and upper and bool(re.match(r'^[ \t]+❯[ \t]+\S',plain[start-2])))
         if glyph in ('›', '»'):
@@ -1058,7 +1112,7 @@ def _frame(fields, lines, pane, *, size=None):
             flat_busy
             or (hermes_busy and _hermes_running(lines, plain, start))
             or (editor == 'claude' and any(' · esc to interrupt' in row for row in tail[1:]))
-            or (editor == 'codex' and any(CODEX_WORKING.match(row.strip()) for row in plain[max(0,start-16):start]))
+            or (editor == 'codex' and any(CODEX_WORKING.match(row.strip()) for row in plain[max(0, start - 16):start]))
             or (editor == 'dsh' and 'esc to interrupt' in tail[1:])
             or (editor == 'agy' and (
                 any(AGY_WORKING.fullmatch(row.strip()) for row in above[-3:])
@@ -1069,6 +1123,33 @@ def _frame(fields, lines, pane, *, size=None):
         if (cursor == start
                 and (SLASH_NAME.fullmatch(draft) or editor == 'codex' and CODEX_SKILL_TOKEN.fullmatch(draft))):
             command_end = _row_width(line[:match.start(3)] + draft)
+        supervisor_rows = ()
+        supervisor_trailing_newline = False
+        supervisor_left_of_wrap = ()
+        if editor in ('claude', 'codex') and draft and not left and match.start(2) == 0:
+            suffix = plain[start][match.start(2) + 1:]
+            continuation = plain[start + 1:cursor + 1]
+            # Remove one prompt separator and the editor's two-cell indent.
+            # Preserve any additional spaces and use the caret to detect
+            # trailing input even when tmux omits trailing cells.
+            # Codex can have one actual empty input row after the notice.
+            # A cursor past the left margin or a second blank row stays ambiguous.
+            extra_row = (editor == 'codex' and start < cursor and column == 2
+                         and not plain[cursor].strip() and footer)
+            content_rows = continuation[:-1] if extra_row else continuation
+            if (suffix.startswith((' ', '\u00a0'))
+                    and all(row.startswith('  ') and row[2:].strip() for row in content_rows)):
+                rows = (suffix[1:], *(row[2:] for row in content_rows))
+                caret_row = plain[cursor]
+                row_end = _row_width(caret_row + 'x') - 1
+                if extra_row or column == row_end:
+                    supervisor_rows = rows
+                    supervisor_trailing_newline = extra_row
+                elif (editor == 'codex' and size and footer and row_end == size[0] - 1
+                      and column == _row_width(caret_row[:-1] + 'x') - 1):
+                    # This position is evidence for a Left probe only. It
+                    # never qualifies as a caret at the end of a draft.
+                    supervisor_left_of_wrap = rows
         return Frame(*base, draft, waiting, menu or selected_command is not None,
                      bool(hermes), boxed, bracketed, command,
                      slash_picker=editor is not None, selected_command=selected_command,
@@ -1085,7 +1166,11 @@ def _frame(fields, lines, pane, *, size=None):
                      command_menu=command_menu,
                      command_ends_at_cursor=column == command_end,
                      command_after_separator=command_end is not None and column == command_end + 1,
-                     claude_colorless_queue_hint=claude_colorless_queue_hint)
+                     claude_colorless_queue_hint=claude_colorless_queue_hint,
+                     supervisor_draft_rows=supervisor_rows,
+                     supervisor_trailing_newline=supervisor_trailing_newline, codex_shortcuts=codex_shortcuts,
+                     supervisor_left_of_wrap=supervisor_left_of_wrap,
+                     pane_width=size[0] if size and editor in ('claude', 'codex') else 0)
     return replace(unavailable, slash_view=slash_view)
 
 
@@ -1372,8 +1457,7 @@ def ready(observed, text, *, operator=False, picker_completed=False):
     return False
 
 
-def try_lock(observed):
-    import fcntl
+def _input_lock_path(observed):
     path=observed.socket.resolve(strict=True)
     socket=path.lstat()
     directory=path.parent.lstat()
@@ -1382,7 +1466,12 @@ def try_lock(observed):
             or directory.st_mode&0o077):
         raise OSError('unsafe tmux input lock location')
     key=hashlib.sha256(f'{socket.st_dev}:{socket.st_ino}:{observed.server}:{observed.pane}'.encode()).hexdigest()
-    lock=path.parent/('.orrery-input-'+key)
+    return path.parent/('.orrery-input-'+key)
+
+
+def try_lock(observed):
+    import fcntl
+    lock = _input_lock_path(observed)
     fd=os.open(lock,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
     try:
         info=os.fstat(fd)
@@ -1495,6 +1584,34 @@ def notice_prefix(text):
     """The header a notification starts with, with its optional message id."""
     match = NOTICE_HEAD.match(text)
     return match.group(0) if match else ''
+
+
+def wait_for_quiet_input(sample, before, *, admit=None):
+    """Require three consecutive seconds of idle, stable input under the pane lock."""
+    quiet_since = None
+    quiet_rows = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if admit is not None and not admit():
+            return False
+        view, rows, running = sample()
+        now = time.monotonic()
+        if (not view or view.identity != before.identity or view.editor != before.editor
+                or view.draft != before.draft or view.supervisor_draft_rows != before.supervisor_draft_rows
+                or view.supervisor_trailing_newline != before.supervisor_trailing_newline
+                or view.waiting or view.selected or view.redrawing or view.scrolled or view.draft_continues
+                or view.bottom_clipped or view.codex_queue_hint or now >= deadline):
+            return False
+        if view.running or running:
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since, quiet_rows = now, rows
+        elif rows != quiet_rows:
+            return False
+        elif now - quiet_since >= 3.0:
+            return True
+        time.sleep(POLL)
+    return False
 
 
 def _notice_paste_digest(view, text, *, original=None):
@@ -1726,6 +1843,521 @@ def same_notice(view, text, *, allow_clipped=False):
     return not remaining
 
 
+def supervisor_draft_rows(view):
+    if (view is None or view.editor not in ('claude', 'codex')
+            or view.waiting or view.selected or view.scrolled or view.draft_continues
+            or view.redrawing or view.bottom_clipped or view.paste_chars is not None
+            or view.claude_paste or not all(view.supervisor_draft_rows)):
+        return ()
+    return view.supervisor_draft_rows
+
+
+def _supervisor_row_starts(view, text, *, allow_trailing_newline=False):
+    rows = supervisor_draft_rows(view)
+    if (not rows or CONTROL_BYTES.search(text)
+            or view.supervisor_trailing_newline and not allow_trailing_newline):
+        return ()
+    consumed = 0
+    starts = []
+    for index, row in enumerate(rows):
+        starts.append(consumed)
+        if index:
+            previous = rows[index - 1]
+            occupied = _row_width(previous + 'x') + 1  # two-cell composer margin
+            next_cells = _row_width(row[0] + 'x') - 1
+            remaining = text[consumed:]
+            if view.pane_width <= 0:
+                return ()
+            edge = view.pane_width - (2 if view.editor == 'claude' else 0)
+            if occupied > edge or (view.editor == 'claude' and previous.endswith(' ')):
+                return ()
+            if remaining.startswith(' '):
+                if view.editor == 'claude':
+                    # The old Claude layout elides the ASCII separator on a
+                    # soft wrap. Refuse if removing that space could hard-wrap
+                    # in the same place, or if the break is far from the edge.
+                    if (row.startswith(' ') or occupied + next_cells > edge
+                            or (len(remaining) >= 10
+                                and occupied + _row_width(remaining[:10] + 'x') - 1 <= edge)):
+                        return ()
+                    consumed += 1
+                elif occupied == edge - 1:
+                    if row.startswith(' ') or next_cells != 1:
+                        return ()
+                    consumed += 1
+                elif occupied + next_cells <= edge - (view.editor == 'codex'):
+                    return ()
+            elif occupied + next_cells <= edge - (view.editor == 'codex'):
+                return ()
+        if not text.startswith(row, consumed):
+            return ()
+        consumed += len(row)
+    return tuple(starts) if consumed == len(text) else ()
+
+
+def same_supervisor_draft(view, text, *, allow_trailing_newline=False):
+    return bool(_supervisor_row_starts(view, text, allow_trailing_newline=allow_trailing_newline))
+
+
+def _supervisor_notice_prefix(view, text):
+    rows = supervisor_draft_rows(view)
+    if not rows:
+        return None
+    visible = sum(map(len, rows))
+    # Soft wraps can hide one ASCII space at each boundary.
+    for size in range(visible, min(len(text), visible + len(rows) - 1) + 1):
+        prefix = text[:size]
+        if same_supervisor_draft(view, prefix, allow_trailing_newline=True):
+            return prefix
+    return None
+
+
+def supervisor_recovery_proof(view, text):
+    if not view or view.editor != 'codex' or view.running or view.mcp_preparing or view.codex_queue_hint:
+        return None
+    prefix = _supervisor_notice_prefix(view, text)
+    if not prefix or not prefix.startswith(SUPERVISOR_NOTICE_HEADING):
+        return None
+    return {
+        'pane_sha256': _pane_digest(view),
+        'prefix_sha256': hashlib.sha256(prefix.encode()).hexdigest(),
+    }
+
+
+def _pane_digest(view):
+    return hashlib.sha256('\t'.join(map(str, view.identity)).encode()).hexdigest()
+
+
+def _erase_receipt_path(view):
+    lock = _input_lock_path(view)
+    return lock.with_name(lock.name + '.erase.json')
+
+
+def _private_receipt(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and info.st_nlink == 1 and not info.st_mode & 0o077)
+
+
+def _clear_erase_receipt(path):
+    if path is None:
+        return
+    try:
+        if not _private_receipt(path.lstat()):
+            raise OSError('unsafe notice erase receipt')
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def retire_empty_erase_receipt(view):
+    """Remove the recovery proof after a caller confirms the locked editor is empty."""
+    if (view.editor != 'codex' or not view.empty or view.running or view.mcp_preparing
+            or view.compacting or view.redrawing or view.scrolled or view.draft_continues
+            or view.bottom_clipped or view.codex_queue_hint):
+        return
+    try:
+        _clear_erase_receipt(_erase_receipt_path(view))
+    except OSError:
+        # Keep a receipt that cannot be safely removed. Empty-editor
+        # submission does not depend on the housekeeping write.
+        return
+
+
+def _save_erase_receipt(path, view, text, remainder):
+    if path is None or not remainder.startswith(SUPERVISOR_NOTICE_HEADING):
+        return
+    receipt = {
+        'version': 1,
+        'epoch': time.time(),
+        'text_sha256': hashlib.sha256(text.encode()).hexdigest(),
+        'pane_sha256': _pane_digest(view),
+        'prefix_sha256': hashlib.sha256(remainder.encode()).hexdigest(),
+    }
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex)
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(receipt, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _read_erase_receipt(view):
+    if view.editor != 'codex':
+        return None
+    try:
+        path = _erase_receipt_path(view)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not _private_receipt(info):
+                return None
+            data = stream.read(1025)
+        if len(data) > 1024:
+            return None
+        receipt = json.loads(data)
+        if (isinstance(receipt, dict) and receipt.get('version') == 1
+                and receipt.get('pane_sha256') == _pane_digest(view)
+                and 0 <= time.time() - receipt['epoch'] <= SUPERVISOR_RECEIPT_MAX_AGE):
+            return receipt
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def retire_seen_empty_erase_receipt(view, capture_input):
+    """Let an observer confirm empty input without racing a delivery."""
+    if not view.empty or _read_erase_receipt(view) is None:
+        return
+    fd = try_lock(view)
+    if fd is None:
+        return
+    try:
+        current = capture_input()
+        if current is not None and current.identity == view.identity:
+            retire_empty_erase_receipt(current)
+    finally:
+        os.close(fd)
+
+
+def _fresh_supervisor_recovery(entry, view, text):
+    if (entry.get('superseded') or entry.get('status') not in SUPERVISOR_PASTED_STATUSES
+            or entry.get('text_sha256') != hashlib.sha256(text.encode()).hexdigest()):
+        return False
+    try:
+        recorded = datetime.strptime(entry['timestamp'], '%Y-%m-%d %H:%M:%S')
+    except (KeyError, TypeError, ValueError):
+        return False
+    proof = supervisor_recovery_proof(view, text)
+    return bool(proof and entry.get('recovery') == proof
+                and 0 <= (datetime.now() - recorded).total_seconds() <= SUPERVISOR_RECEIPT_MAX_AGE)
+
+
+def owned_supervisor_notice(view, *, seat=None, state_path=None, allow_prefix=False):
+    if not view or view.running or view.mcp_preparing or view.codex_queue_hint:
+        return None
+    rows = supervisor_draft_rows(view)
+    if not rows:
+        return None
+    receipt = _read_erase_receipt(view)
+    if receipt is not None:
+        # A pane can still be displaying the pre-erase full notice. Do
+        # not accept another edit until it shows the committed prefix.
+        for text in (SUPERVISOR_NUDGE, LEGACY_SUPERVISOR_NUDGE):
+            if receipt.get('text_sha256') == hashlib.sha256(text.encode()).hexdigest():
+                proof = supervisor_recovery_proof(view, text)
+                if proof and receipt.get('prefix_sha256') == proof['prefix_sha256']:
+                    return text
+        return None
+    for text in (SUPERVISOR_NUDGE, LEGACY_SUPERVISOR_NUDGE):
+        if same_supervisor_draft(view, text, allow_trailing_newline=True):
+            return text
+    stock_prefixes = []
+    if allow_prefix and view.editor == 'codex':
+        for text in (SUPERVISOR_NUDGE, LEGACY_SUPERVISOR_NUDGE):
+            prefix = _supervisor_notice_prefix(view, text)
+            if prefix and prefix.startswith(SUPERVISOR_NOTICE_HEADING):
+                stock_prefixes.append(text)
+    station_notice = len(rows) <= 12 and rows[0].startswith(SUPERVISOR_STATION_PREFIX)
+    if not seat or state_path is None or not (stock_prefixes or station_notice):
+        return None
+    # A station notice contains a varying subject; a prefix alone never owns
+    # that text. The journal entry must belong to this admitted recipient.
+    try:
+        records = json.loads(state_path.read_text())['_unsent_nudges'][-20:]
+        entries = [entry for entry in records if isinstance(entry, dict) and entry.get('seat') == seat]
+        digests = {entry['text_sha256'] for entry in entries} if station_notice else set()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    recorded = [text for text in stock_prefixes if entries and _fresh_supervisor_recovery(entries[-1], view, text)]
+    if len(recorded) == 1:
+        return recorded[0]
+    if not station_notice or not digests:
+        return None
+    for separators in product(('', ' '), repeat=len(rows) - 1):
+        text = rows[0] + ''.join(sep + row for sep, row in zip(separators, rows[1:]))
+        if (hashlib.sha256(text.encode()).hexdigest() in digests
+                and same_supervisor_draft(view, text, allow_trailing_newline=True)):
+            return text
+    return None
+
+
+def _wait_for_supervisor_frame(capture_input, before, deadline, matches, admit):
+    while time.monotonic() < deadline:
+        if admit is not None and not admit():
+            return None
+        view = capture_input()
+        if view is not None and (view.identity != before.identity or view.editor != before.editor):
+            return None
+        if (view is not None and not (view.running or view.redrawing or view.waiting or view.selected
+                or view.scrolled or view.bottom_clipped or view.draft_continues)
+                and time.monotonic() < deadline and matches(view)):
+            return view
+        time.sleep(POLL)
+    return None
+
+
+def restore_supervisor_caret(command, pane, before, *, admit=None):
+    """Undo the Left probe using pane metadata, even while the screen is blocked."""
+    if admit is not None and not admit():
+        return False
+    identity = command('display-message', '-p', '-t', pane,
+                       '#{socket_path}\t#{pid}\t#{pane_id}\t#{pane_pid}')
+    if identity.returncode or identity.stdout.rstrip('\n') != '\t'.join(map(str, before.identity)):
+        return False
+    return command('send-keys', '-t', pane, 'Right').returncode == 0
+
+
+def _codex_notice_linefeed(command, pane, before, prefix, wait_for, restore_caret):
+    """Return False at a visible end/wrap, True after LF, or None if ambiguous."""
+    if not before.supervisor_trailing_newline:
+        return False
+
+    # A space can fill the last usable cell and move the caret down while
+    # tmux trims the space. That frame is indistinguishable from a LF.
+    last_row = before.supervisor_draft_rows[-1]
+    occupied = _row_width(last_row + 'x') + 1  # includes the two-cell indent
+    if occupied == before.pane_width - 2:
+        return None
+
+    def after_left(view):
+        return (view.pane_width == before.pane_width
+                and (same_supervisor_draft(view, prefix)
+                     or view.supervisor_left_of_wrap == before.supervisor_draft_rows))
+
+    try:
+        if command('send-keys', '-t', pane, 'Left').returncode:
+            return None
+        landed = wait_for(after_left)
+    finally:
+        restored = restore_caret(before)
+
+    def restored_position(view):
+        return (view.pane_width == before.pane_width and view.supervisor_trailing_newline
+                and same_supervisor_draft(view, prefix, allow_trailing_newline=True))
+
+    if not restored or landed is None or wait_for(restored_position) is None:
+        return None
+    return not bool(landed.supervisor_left_of_wrap)
+
+
+def confirm_supervisor_draft(command, pane, view, text, capture_input, *, deadline):
+    if view is None or view.running or not same_supervisor_draft(view, text, allow_trailing_newline=True):
+        return False
+    if not view.supervisor_trailing_newline:
+        return True
+    if view.editor != 'codex':
+        return False
+    if not _verified_notice_boundary(text, len(text)) or time.monotonic() >= deadline:
+        return False
+
+    def wait_for(matches):
+        return _wait_for_supervisor_frame(capture_input, view, deadline, matches, None)
+
+    return _codex_notice_linefeed(command, pane, view, text, wait_for,
+                                  lambda frame: restore_supervisor_caret(command, pane, frame)) is False
+
+
+def _restore_codex_notice(command, pane, view, remainder, text, linefeed, wait_for, restore_caret, admit,
+                          receipt_path):
+    current_linefeed = _codex_notice_linefeed(command, pane, view, remainder, wait_for, restore_caret)
+    if current_linefeed is not False or view.bracketed is not True:
+        return
+    suffix = text[len(remainder):] + ('\n' if linefeed else '')
+    if not suffix:
+        return
+    buffer = 'orrery-restore-' + uuid.uuid4().hex
+    try:
+        if command('load-buffer', '-b', buffer, '-', input=suffix).returncode:
+            return
+        current = wait_for(lambda frame: frame.pane_width == view.pane_width
+                           and frame.supervisor_trailing_newline == view.supervisor_trailing_newline
+                           and same_supervisor_draft(frame, remainder, allow_trailing_newline=True))
+        if current is None or current.bracketed is not True or (admit is not None and not admit()):
+            return
+        _clear_erase_receipt(receipt_path)
+        if command('paste-buffer', '-r', '-p', '-d', '-b', buffer, '-t', pane).returncode:
+            return
+        wait_for(lambda frame: (not linefeed or frame.supervisor_trailing_newline)
+                 and same_supervisor_draft(frame, text, allow_trailing_newline=True))
+    finally:
+        command('delete-buffer', '-b', buffer)
+
+
+def _verified_notice_boundary(text, index):
+    return index == 0 or (
+        not text[index - 1].isspace() and category(text[index - 1]) not in ('Mn', 'Me', 'Cf')
+    )
+
+
+def _erase_codex_notice(command, pane, before, text, capture_input, *, admit, on_incomplete,
+                        restore_caret):
+    deadline = time.monotonic() + NOTICE_ERASE_TIMEOUT
+
+    def wait_for(matches):
+        return _wait_for_supervisor_frame(capture_input, before, deadline, matches, admit)
+
+    if before.empty:
+        # A caller cleaning up after a paste has the previous empty frame.
+        # Before deleting anything, require the whole draft on that pane.
+        pasted = wait_for(lambda frame: same_supervisor_draft(frame, text, allow_trailing_newline=True))
+        if pasted is None:
+            return None
+        before = pasted
+    starting = _supervisor_notice_prefix(before, text)
+    if not starting:
+        return None
+    starts = _supervisor_row_starts(before, starting, allow_trailing_newline=True)
+    boundaries = (*starts, len(starting) - 1, len(starting))
+    if not all(_verified_notice_boundary(starting, index) for index in boundaries):
+        return None
+    receipt_path = None
+    if text in (SUPERVISOR_NUDGE, LEGACY_SUPERVISOR_NUDGE):
+        try:
+            receipt_path = _erase_receipt_path(before)
+        except OSError:
+            return None
+    remaining = starting
+    original_linefeed = False
+    attempted = False
+
+    def matches_remaining(frame):
+        if frame.pane_width != before.pane_width:
+            return False
+        if not attempted and frame.supervisor_trailing_newline != before.supervisor_trailing_newline:
+            return False
+        return (frame.empty if not remaining else
+                same_supervisor_draft(frame, remaining, allow_trailing_newline=True))
+
+    try:
+        while remaining:
+            view = wait_for(matches_remaining)
+            if view is None:
+                break
+            linefeed = _codex_notice_linefeed(command, pane, view, remaining, wait_for, restore_caret)
+            if (linefeed is None or (linefeed and (attempted or remaining != text))
+                    or (admit is not None and not admit()) or time.monotonic() >= deadline):
+                break
+            if not attempted:
+                original_linefeed = linefeed
+            starts = _supervisor_row_starts(view, remaining, allow_trailing_newline=True)
+            # Reconfirm the editor after the first key, then keep each
+            # subsequent batch within the last visible row.
+            count = 1 if not attempted else len(remaining) - starts[-1]
+            if not _verified_notice_boundary(remaining, len(remaining) - count):
+                break
+            _clear_erase_receipt(receipt_path)
+            attempted = True
+            if command('send-keys', '-t', pane, *('BSpace',) * (count + linefeed)).returncode:
+                break
+            remaining = remaining[:-count]
+            # Only a successful command establishes a recoverable expected
+            # prefix. The later reader must still see exactly that prefix.
+            _save_erase_receipt(receipt_path, view, text, remaining)
+        if attempted and not remaining:
+            if cleared := wait_for(matches_remaining):
+                return cleared
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        pass
+    if not attempted:
+        return None
+
+    # A timeout or write error can still leave a shorter owned draft. Restore
+    # the initial draft only at a fresh, proven end in the same composer.
+    deadline = time.monotonic() + NOTICE_RESTORE_TIMEOUT
+    remainder = None
+    observed = None
+    observed_since = None
+
+    def owned_or_empty(frame):
+        nonlocal remainder, observed, observed_since
+        if frame.empty:
+            return True
+        remainder = _supervisor_notice_prefix(frame, text)
+        if (not remainder or not starting.startswith(remainder)
+                or (remainder == starting and frame.supervisor_trailing_newline == before.supervisor_trailing_newline)):
+            observed = None
+            return False
+        state = frame.pane_width, frame.supervisor_trailing_newline, frame.supervisor_draft_rows
+        now = time.monotonic()
+        if state != observed:
+            observed, observed_since = state, now
+            return False
+        return now - observed_since >= SUBMISSION_CLEAR_GRACE
+
+    try:
+        view = wait_for(owned_or_empty)
+        if view is not None:
+            if view.empty:
+                return view
+            _restore_codex_notice(command, pane, view, remainder, starting, original_linefeed,
+                                  wait_for, restore_caret, admit, receipt_path)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        pass
+    if on_incomplete is not None:
+        on_incomplete()
+    return None
+
+
+def erase_supervisor_draft(command, pane, before, text, capture_input, *, admit=None, on_incomplete=None,
+                           restore_notice_caret=None, exit_notice=False):
+    """Erase confirmed notice rows under the caller's pane lock."""
+    # DRAFT-8 callers still pass exit_notice while services reload. The
+    # Codex eraser now applies to every caller.
+    if before.editor == 'codex':
+        if restore_notice_caret is None:
+            restore_notice_caret = lambda view: restore_supervisor_caret(command, pane, view, admit=admit)
+        return _erase_codex_notice(command, pane, before, text, capture_input,
+                                  admit=admit, on_incomplete=on_incomplete, restore_caret=restore_notice_caret)
+    deadline = time.monotonic() + NOTICE_ERASE_TIMEOUT
+    delete_attempted = False
+    erased = False
+
+    def wait_for(matches):
+        return _wait_for_supervisor_frame(capture_input, before, deadline, matches, admit)
+
+    remaining = text
+    trailing = before.supervisor_trailing_newline
+    try:
+        while remaining:
+            view = wait_for(lambda frame: frame.supervisor_trailing_newline == trailing
+                            and same_supervisor_draft(frame, remaining, allow_trailing_newline=trailing))
+            if view is None:
+                return None
+            starts = _supervisor_row_starts(view, remaining, allow_trailing_newline=trailing)
+            if trailing:
+                # Verify the caret at the prior row's end. Always restore its
+                # position after the probe, including on timeout or refusal.
+                try:
+                    if command('send-keys', '-t', pane, 'Left').returncode:
+                        return None
+                    if wait_for(lambda frame: same_supervisor_draft(frame, remaining)) is None:
+                        return None
+                finally:
+                    restored = command('send-keys', '-t', pane, 'Right').returncode == 0
+                if not restored or wait_for(
+                        lambda frame: frame.supervisor_trailing_newline
+                        and same_supervisor_draft(frame, remaining, allow_trailing_newline=True)) is None:
+                    return None
+            prefix = remaining if trailing else remaining[:starts[-1]]
+            count = 1 if trailing else len(remaining) - len(prefix)
+            if time.monotonic() >= deadline or (admit is not None and not admit()):
+                return None
+            delete_attempted = True
+            if command('send-keys', '-t', pane, *('BSpace',) * count).returncode:
+                return None
+            remaining, trailing = prefix, False
+        view = wait_for(lambda frame: frame.empty)
+        erased = view is not None
+        return view
+    finally:
+        if delete_attempted and not erased and on_incomplete is not None:
+            on_incomplete()
+
+
 def _discard_unsubmitted_slash(command, admit, pane, before, text):
     """Remove an owned slash draft whose full text and caret are still visible."""
     if not SLASH_NAME.fullmatch(text) or not admit():
@@ -1733,7 +2365,7 @@ def _discard_unsubmitted_slash(command, admit, pane, before, text):
     view = capture(command, pane, verify=True)
     if (view is None or view.identity != before.identity or view.editor != before.editor
             or view.draft != text or not view.command_ends_at_cursor or view.waiting
-            or view.redrawing or view.running or view.scrolled or view.draft_continues
+            or view.redrawing or view.scrolled or view.draft_continues or view.bottom_clipped
             or not view.allows_paste(text) or not admit()):
         return
     keys = observed_key_command(pane, view, 'BSpace', repeat=len(text))
@@ -1752,13 +2384,18 @@ def _discard_unsubmitted_slash(command, admit, pane, before, text):
 
 def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=None,discard_unsubmitted=False,
            prepare_mcp=False,on_owned_draft=None,on_trace=None,on_draft_failure=None,retry_pending=False,
-           enter_handoff=None,message_read=None,before_submit_key=None,require_idle=False):
+           enter_handoff=None,message_read=None,before_submit_key=None,require_idle=False,
+           discard_supervisor_notice=None,
+           discard_notice_modal=None,allow_matching_draft=True,before_submit=None,
+           before_paste=None,before_notice_erase=None,discard_command=None,exit_notice=False,
+           restore_notice_caret=None,cancel_requested=None):
     """Watcher path. Refused means a prompt was never pasted."""
     timeout = DRAFT_PROBE_TIMEOUT if retry_pending else TIMEOUT
     end = time.monotonic() + timeout if deadline is None else deadline
     fd=None
     pasted=False
     draft_frame = None
+    replacing_notice = False
 
     def remember_frame(metadata, lines):
         nonlocal draft_frame
@@ -1775,6 +2412,12 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
         if on_trace is not None:
             on_trace(stage, result)
 
+    def cancelled():
+        return cancel_requested is not None and cancel_requested()
+
+    def can_continue():
+        return not cancelled() and admit()
+
     # A read receipt ends the delivery even when an earlier attempt could not
     # confirm the editor: the recipient already consumed this Mail.
     try:
@@ -1785,25 +2428,50 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
         trace('confirm', 'read')
         return 'accepted'
 
-    def capture_input(*, verify=False):
+    def capture_input(*, verify=False, discarding=False, on_frame=None):
+        blocked = False
+
+        def observe(metadata, lines):
+            nonlocal blocked
+            if on_draft_failure is not None:
+                remember_frame(metadata, lines)
+            if discarding and discard_notice_modal is not None:
+                plain = [SGR.sub('', OSC8.sub('', line)) for line in lines]
+                blocked = bool(discard_notice_modal(plain))
+            if on_frame is not None:
+                on_frame(metadata, lines)
+
         options = {'verify': True} if verify else {}
-        if on_draft_failure is not None:
-            options['on_frame'] = remember_frame
+        if discarding or on_frame is not None or on_draft_failure is not None:
+            options['on_frame'] = observe
         view = capture(command, pane, **options)
+        if blocked:
+            return None
         return confirm_wrapped_editor(view) if needs_wrapped_editor(view, text) else view
 
-    def capture_draft(identity):
-        view = capture_input()
+    def sample_notice():
+        fingerprint = None
+
+        def observe(metadata, lines):
+            nonlocal fingerprint
+            fields = metadata.split('\t')
+            fingerprint = fields[4:7], tuple(lines)
+
+        view = capture_input(discarding=True, on_frame=observe)
+        return view, fingerprint, False
+
+    def capture_draft(identity, *, discarding=False):
+        view = capture_input(discarding=discarding)
         if view is None or view.identity != identity or not view.redrawing:
             return view
         redraw_deadline = min(end, time.monotonic() + REDRAW_GRACE)
         while time.monotonic() < redraw_deadline:
             time.sleep(POLL)
-            view = capture_input()
+            view = capture_input(discarding=discarding)
             if view is not None and view.identity != identity:
                 return view
             if view is not None and not view.redrawing:
-                return capture_input() if admit() else None
+                return capture_input(discarding=discarding) if can_continue() else None
         return view
 
     try:
@@ -1813,7 +2481,9 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
         fd=try_lock(current)
         if fd is None:
             return defer('refused', 'pane_locked')
-        if not admit():
+        if not can_continue():
+            if cancelled():
+                return defer('refused', 'delivery_cancelled')
             return defer('refused', 'pane_changed')
         before=capture_draft(current.identity)
         if not before or before.identity!=current.identity:
@@ -1829,6 +2499,40 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
         if require_idle and (before.running or before.codex_queue_hint):
             return defer('refused', 'agent_working')
         if require_idle and not before.empty:
+            return defer('refused', 'editor_not_empty')
+        if current.empty and current.editor == before.editor:
+            retire_empty_erase_receipt(before)
+        enter_attempted = enter_handoff is not None and enter_handoff.enter_attempted()
+        if discard_supervisor_notice is not None and not before.empty and not enter_attempted:
+            owned_text = discard_supervisor_notice(before)
+            if owned_text:
+                erase_started = time.monotonic()
+                replacing_notice = before_notice_erase is None
+                quiet = (wait_for_quiet_input(sample_notice, before, admit=can_continue)
+                         if replacing_notice else before_notice_erase(before))
+                if cancelled():
+                    return defer('refused', 'delivery_cancelled')
+                if not quiet:
+                    return defer('refused', 'agent_working')
+                erase_incomplete = False
+
+                def mark_erase_incomplete():
+                    nonlocal erase_incomplete
+                    erase_incomplete = True
+
+                before = erase_supervisor_draft(command, pane, before, owned_text,
+                                                lambda: capture_input(discarding=True),
+                                                admit=admit, on_incomplete=mark_erase_incomplete,
+                                                restore_notice_caret=restore_notice_caret)
+                if before is None:
+                    return defer('refused', 'notice_erase_incomplete' if erase_incomplete else 'editor_not_empty')
+                if deadline is None:
+                    end += time.monotonic() - erase_started
+        # An erase already in flight keeps its pane checks and cleanup on
+        # shutdown. Do not start a new paste after it releases the editor.
+        if cancelled():
+            return defer('refused', 'delivery_cancelled')
+        if not before.empty and not allow_matching_draft:
             return defer('refused', 'editor_not_empty')
         resuming=not before.empty
         resume_exit = resuming and selected_exit_picker(before, text)
@@ -1894,7 +2598,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
             return (bool(digest) and view.editor == before.editor and _matches_paste_summary(view, text)
                     and os.pread(fd, len(digest)+1, 0) == digest)
 
-        if enter_handoff is not None and enter_handoff.enter_attempted():
+        if enter_attempted:
             # A prior process may have sent the key even if it was unable to
             # record the outcome. A later empty screen cannot distinguish a
             # completed submission from someone clearing the draft.
@@ -1956,6 +2660,12 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
 
         try:
             if name is not None:
+                if before_paste is not None:
+                    check_started = time.monotonic()
+                    if not before_paste(before):
+                        return defer('refused', 'agent_working')
+                    if deadline is None:
+                        end += time.monotonic() - check_started
                 # Pad only the wire paste. Retry receipts still identify the
                 # original notice even after a resize or process restart.
                 payload = text.ljust(CLAUDE_FOLDED_PASTE_CHARS) if fold_target else text
@@ -1963,11 +2673,15 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                     return defer('refused', 'load_buffer_failed')
                 if time.monotonic()>=end:
                     return defer('refused', 'submission_deadline')
-                if not admit():
+                if not can_continue():
+                    if cancelled():
+                        return defer('refused', 'delivery_cancelled')
                     return defer('refused', 'pane_changed')
-                current=capture_draft(before.identity)
+                current=capture_draft(before.identity, discarding=replacing_notice)
                 if not current or current.identity!=before.identity:
                     return defer('refused', 'pane_changed')
+                if replacing_notice and (current.running or current.codex_queue_hint):
+                    return defer('refused', 'agent_working')
                 if current.mcp_preparing and not (prepare_mcp and text == '/mcp'):
                     return defer('refused', 'antigravity_mcp_preparing')
                 if current.compacting:
@@ -1976,11 +2690,14 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                     return defer('refused', 'editor_changed')
                 if output_generation_lost(current):
                     return defer('refused', 'completion_generation_unavailable')
+                retire_empty_erase_receipt(current)
                 if fold_target:
                     if _claude_fold_target(current) != fold_target:
                         return defer('refused', 'notice_layout_changed')
                 elif sized_notice and (current.claude_notice_size is None or not _claude_notice_fits(current, text)):
                     return defer('refused', 'notice_layout_changed')
+                if cancelled():
+                    return defer('refused', 'delivery_cancelled')
                 if claim_handoff is not None:
                     claim_codex = getattr(enter_handoff, 'claim_codex', None)
                     claimed = (claim_codex(current, text)
@@ -1988,6 +2705,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                                else claim_handoff(resuming=False))
                     if not claimed:
                         return defer('unknown', 'prior_delivery_unconfirmed')
+                if cancelled():
+                    return defer('unknown' if claim_handoff is not None else 'refused', 'delivery_cancelled')
                 if digest:
                     try:
                         os.ftruncate(fd, 0)
@@ -2025,6 +2744,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                 picker_completed = navigated is not None and _agy_tab_completed(navigated)
                 exit_picker = selected_exit_picker(view, text)
                 return (not view.compacting and visible_draft_end(view)
+                        and not (replacing_notice and (view.running or view.codex_queue_hint))
                         and (not resuming or same_draft(view) or exit_picker)
                         and (exit_picker or menu_wait.ready(view, picker_completed=picker_completed)))
 
@@ -2034,7 +2754,9 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                 return defer('unknown', reason, owned=view if owned else None)
 
             while time.monotonic()<end:
-                view=capture_input()
+                if cancelled():
+                    return incomplete('delivery_cancelled', latest)
+                view=capture_input(discarding=replacing_notice)
                 if not view or view.identity!=before.identity:return defer('unknown', 'pane_changed')
                 if output_generation_lost(view):
                     return defer('unknown', 'completion_generation_unavailable')
@@ -2058,12 +2780,14 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                 choice = ((view.editor, view.draft, view.selected_command)
                           if confirmed_draft(view) or problem == 'completion-mismatch' or selection_key else None)
                 if choice is not None and choice==previous:
-                    if not admit():
+                    if not can_continue():
+                        if cancelled():
+                            return incomplete('delivery_cancelled', latest)
                         return defer('unknown', 'pane_changed')
                     if time.monotonic()>=end:
                         return defer('unknown', 'submission_deadline')
                     prior_view = view
-                    view=capture_input(verify=guarded_input or view.selected)
+                    view=capture_input(verify=guarded_input or view.selected, discarding=replacing_notice)
                     if not view or view.identity!=before.identity:
                         return defer('unknown', 'pane_changed')
                     if output_generation_lost(view):
@@ -2111,7 +2835,18 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                             previous = None
                             continue
                         if confirmed and time.monotonic()<end:
+                            if before_submit is not None:
+                                if not before_submit():
+                                    return defer('refused', 'exit_identity_unpreserved')
+                                view = capture_input()
+                                if (not view or view.identity != before.identity or not confirmed_draft(view)
+                                        or (view.editor, view.draft, view.selected_command) != choice
+                                        or not can_continue()
+                                        or time.monotonic() >= end):
+                                    return defer('refused', 'editor_changed')
                             key = 'Tab' if view.codex_queue_hint else 'C-m'
+                            if cancelled():
+                                return incomplete('delivery_cancelled', view)
                             args = (observed_key_command(pane, view, key, picker_before=prior_view, picker_text=text)
                                     if guarded_input or view.selected
                                     else ['send-keys', '-t', pane, key])
@@ -2121,6 +2856,8 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
                                 return incomplete('prior_delivery_unconfirmed', view)
                             if before_submit_key is not None and not before_submit_key():
                                 return incomplete('submit_key_refused', view)
+                            if cancelled():
+                                return incomplete('delivery_cancelled', view)
                             submit_key_attempted=True
                             trace('submit', f'{key}:attempted')
                             result = command(*args)
@@ -2193,7 +2930,7 @@ def submit(command,admit,pane,text,*,deadline=None,on_wait=None,claim_handoff=No
             if name is not None:
                 if discard_unsubmitted and pasted and not (submit_key_attempted or lost_output_generation):
                     try:
-                        _discard_unsubmitted_slash(command, admit, pane, before, text)
+                        _discard_unsubmitted_slash(discard_command or command, admit, pane, before, text)
                     except (OSError, RuntimeError, subprocess.TimeoutExpired):
                         pass
                 try:command('delete-buffer','-b',name)
